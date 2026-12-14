@@ -335,11 +335,15 @@ public class ServerDashboardFrame extends JFrame {
         JButton powerBtn = createSidebarActionButton("Điều khiển nguồn", DashboardIcons.power(16, new Color(0x93, 0xC5, 0xFD)));
         powerBtn.addActionListener(e -> openPowerControlDialog());
 
+        JButton monitorBtn = createSidebarActionButton("Giám sát cảnh báo",
+                DashboardIcons.shield(16, new Color(0x93, 0xC5, 0xFD)));
+        monitorBtn.addActionListener(e -> openMonitorConfigDialog());
+
         JPanel quickGroup = new JPanel();
         quickGroup.setLayout(new BoxLayout(quickGroup, BoxLayout.Y_AXIS));
         quickGroup.setOpaque(false);
         quickGroup.setAlignmentX(Component.CENTER_ALIGNMENT);
-        for (JButton btn : List.of(addDeviceBtn, deleteDeviceButton, remoteScreenButton, allScreensBtn, powerBtn)) {
+        for (JButton btn : List.of(addDeviceBtn, deleteDeviceButton, remoteScreenButton, allScreensBtn, powerBtn, monitorBtn)) {
             quickGroup.add(btn);
             quickGroup.add(Box.createVerticalStrut(4));
         }
@@ -1751,6 +1755,21 @@ public class ServerDashboardFrame extends JFrame {
         new UsageChartDialog(this, selected.clientId(), label, metricsDao,
                 serverEngine.getActivityDao(), java.time.ZoneId.systemDefault())
                 .setVisible(true);
+    }
+
+    private void openMonitorConfigDialog() {
+        if (serverEngine.getMonitorDao() == null || serverEngine.getMonitorRuleEngine() == null) {
+            JOptionPane.showMessageDialog(this,
+                    "Giám sát cảnh báo cần cơ sở dữ liệu (engine chạy không DB).",
+                    "Không khả dụng", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        List<ClientRecord> allClients = clientDao == null ? List.of() : clientDao.getAllClients();
+        MonitorConfigDialog dialog = new MonitorConfigDialog(this, serverEngine.getMonitorDao(),
+                serverEngine.getMonitorRuleEngine(), allClients,
+                serverEngine.getGeminiKeyStore(), serverEngine.getGeminiApi(),
+                serverEngine::publishMonitorStatus);
+        dialog.setVisible(true);
     }
 
     private void openAboutDialog() {

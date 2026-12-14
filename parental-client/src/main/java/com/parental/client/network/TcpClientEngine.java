@@ -45,6 +45,7 @@ import com.parental.common.protocol.payload.CommandPayload;
 import com.parental.common.protocol.payload.ConfigSyncPayload;
 import com.parental.common.protocol.payload.HandshakePayload;
 import com.parental.common.protocol.payload.MetricsPayload;
+import com.parental.common.protocol.payload.MonitorStatusPayload;
 import com.parental.common.protocol.payload.RemoteInputAckPayload;
 import com.parental.common.protocol.payload.RemoteInputControlPayload;
 import com.parental.common.protocol.payload.RemoteInputEventPayload;
@@ -128,6 +129,8 @@ public class TcpClientEngine implements AutoCloseable {
 
     /** Epoch millis của phản hồi (ACK) gần nhất từ server — 0 nếu chưa nhận. */
     private final AtomicLong lastAckTimestampMs = new AtomicLong(0);
+    /** Trạng thái giám sát đã hiển thị gần nhất (null = chưa nhận). */
+    private volatile Boolean lastMonitorStatusActive;
     /** Epoch millis của HANDSHAKE gửi thành công gần nhất — 0 nếu chưa gửi. */
     private final AtomicLong lastHandshakeTimestampMs = new AtomicLong(0);
     /** Epoch millis của HOẠT ĐỘNG INBOUND gần nhất từ server (ACK/COMMAND/...). */
@@ -1040,6 +1043,7 @@ public class TcpClientEngine implements AutoCloseable {
             case INPUT_CONTROL -> handleRemoteInputControl(message);
             case INPUT_EVENT -> handleRemoteInputEvent(message);
             case INPUT_ACK -> log.debug("INPUT_ACK from server ignored (client sends only)");
+            case MONITOR_STATUS -> handleMonitorStatus(message);
             case HANDSHAKE, HEARTBEAT, METRICS_REPORT, PAIR_REQUEST, PAIR_RESPONSE ->
                     log.debug("Unexpected {} from server, ignored", message.getType());
             case ACTIVITY_REPORT -> log.debug("ACTIVITY_REPORT from server ignored (client does not expect)");
@@ -1054,6 +1058,36 @@ public class TcpClientEngine implements AutoCloseable {
      * ngừng engine. Server đóng socket ngay sau khi gửi UNPAIR nên không cần
      * chủ động ngắt — connectLoop sẽ không reconnect được vì stop() đã chạy.
      */
+    /**
+     * Hiển thị trạng thái giám sát (PROTOCOL.md Mục 3.12). Chỉ báo bật/tắt —
+     * không có evidence/cảnh báo và không có nội dung người dùng. Chỉ hiển thị
+     * lại khi trạng thái đổi để tránh làm phiền khi reconnect.
+     */
+    private void handleMonitorStatus(BaseMessage<?> message) {
+        if (!(message.getPayload() instanceof MonitorStatusPayload status)) {
+            log.warn("MONITOR_STATUS with invalid payload ignored");
+            return;
+        }
+        log.info("MONITOR_STATUS received: active={}, mode={}",
+                status.active(), status.mode());
+        Boolean previous = lastMonitorStatusActive;
+        lastMonitorStatusActive = status.active();
+        if (previous != null && previous == status.active()) {
+            return;
+        }
+        String text = status.active()
+                ? "Giám sát hoạt động đang bật trên thiết bị này. "
+                        + "Chỉ người quản lý xem trên Server; không có nội dung màn hình hay bàn phím nào được ghi."
+                : "Giám sát hoạt động đã tắt trên thiết bị này.";
+        try {
+            if (actionDispatcher != null) {
+                actionDispatcher.notifyUser(text);
+            }
+        } catch (RuntimeException e) {
+            log.debug("MONITOR_STATUS notification ignored: {}", e.getClass().getSimpleName());
+        }
+    }
+
     private void handleUnpair(BaseMessage<?> message) {
         String reason = message.getPayload() instanceof UnpairPayload unpair
                 ? unpair.reason() : UnpairPayload.DEFAULT_REASON;

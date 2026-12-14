@@ -11,6 +11,7 @@ import com.parental.common.protocol.payload.CommandPayload;
 import com.parental.common.protocol.payload.ConfigSyncPayload;
 import com.parental.common.protocol.payload.HandshakePayload;
 import com.parental.common.protocol.payload.MetricsPayload;
+import com.parental.common.protocol.payload.MonitorStatusPayload;
 import com.parental.common.protocol.payload.PairRequestPayload;
 import com.parental.common.protocol.payload.PairResponsePayload;
 import com.parental.common.protocol.payload.RemoteInputAckPayload;
@@ -151,6 +152,7 @@ public final class JsonProtocolParser {
             case INPUT_CONTROL -> RemoteInputControlPayload.class;
             case INPUT_EVENT -> RemoteInputEventPayload.class;
             case INPUT_ACK -> RemoteInputAckPayload.class;
+            case MONITOR_STATUS -> MonitorStatusPayload.class;
             case HEARTBEAT, ACK -> Map.class; // payload rỗng: {}
         };
 

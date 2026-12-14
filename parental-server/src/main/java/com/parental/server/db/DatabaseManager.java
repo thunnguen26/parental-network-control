@@ -257,6 +257,84 @@ public class DatabaseManager {
                     )
                     """);
 
+            // Cảnh báo CHỈ-GIÁM-SÁT (MONITOR-ONLY): bảng riêng, tách hẳn
+            // blocked_domains/blocked_processes và command_logs. Không có
+            // trường nào ở đây được dùng để gửi lệnh xuống Client.
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS monitor_profile (
+                        id                       INTEGER PRIMARY KEY CHECK (id = 1),
+                        mode                     VARCHAR NOT NULL DEFAULT 'MANUAL',
+                        manual_enabled           INTEGER NOT NULL DEFAULT 0,
+                        schedule_days            VARCHAR,
+                        start_time               VARCHAR,
+                        end_time                 VARCHAR,
+                        zone_id                  VARCHAR,
+                        cooldown_seconds         INTEGER NOT NULL DEFAULT 300,
+                        pattern_window_seconds   INTEGER NOT NULL DEFAULT 600,
+                        pattern_switch_threshold INTEGER NOT NULL DEFAULT 12,
+                        ai_enabled               INTEGER NOT NULL DEFAULT 0,
+                        ai_provider              VARCHAR(32),
+                        ai_model                 VARCHAR(128),
+                        updated_at               TIMESTAMP
+                    )
+                    """);
+
+            // Migration cho DB đã có monitor_profile từ bản trước.
+            addColumnIfMissing(connection, "monitor_profile", "ai_provider", "VARCHAR(32)");
+            addColumnIfMissing(connection, "monitor_profile", "ai_model", "VARCHAR(128)");
+
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS monitor_alert_types (
+                        type_id VARCHAR PRIMARY KEY,
+                        enabled INTEGER NOT NULL DEFAULT 1
+                    )
+                    """);
+
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS monitor_clients (
+                        client_id VARCHAR PRIMARY KEY,
+                        FOREIGN KEY (client_id) REFERENCES clients(client_id) ON DELETE CASCADE
+                    )
+                    """);
+
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS monitor_domain_watchlist (
+                        domain VARCHAR PRIMARY KEY
+                    )
+                    """);
+
+            // Bằng chứng tối giản: KHÔNG lưu URL path/query/fragment, tiêu đề
+            // cửa sổ, nội dung trang, clipboard hay ảnh chụp.
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS monitor_alerts (
+                        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                        client_id      VARCHAR NOT NULL,
+                        type_id        VARCHAR NOT NULL,
+                        previous_value VARCHAR(255),
+                        current_value  VARCHAR(255),
+                        source         VARCHAR(64),
+                        rule_id        VARCHAR(64),
+                        rule_version   VARCHAR(32),
+                        quality        VARCHAR(16),
+                        summary        VARCHAR(500),
+                        observed_at    INTEGER NOT NULL,
+                        created_at     INTEGER NOT NULL,
+                        expires_at     INTEGER NOT NULL,
+                        FOREIGN KEY (client_id) REFERENCES clients(client_id) ON DELETE CASCADE
+                    )
+                    """);
+
+            // Audit xem/xuất bằng chứng — bảng riêng, KHÔNG bị job retention
+            // 7 ngày của monitor_alerts xóa.
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS monitor_audit (
+                        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                        action      VARCHAR(64) NOT NULL,
+                        target      VARCHAR(128),
+                        recorded_at INTEGER NOT NULL
+                    )
+                    """);
+
             statement.execute("CREATE INDEX IF NOT EXISTS idx_metrics_client_time "
                     + "ON metrics_logs(client_id, recorded_at)");
             statement.execute("CREATE INDEX IF NOT EXISTS idx_metrics_recorded_at "
@@ -265,6 +343,10 @@ public class DatabaseManager {
                     + "ON activity_logs(client_id, recorded_at)");
             statement.execute("CREATE INDEX IF NOT EXISTS idx_metrics_daily_date "
                     + "ON metrics_daily_usage(usage_date)");
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_monitor_alerts_expiry "
+                    + "ON monitor_alerts(expires_at)");
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_monitor_alerts_client_time "
+                    + "ON monitor_alerts(client_id, created_at)");
         }
     }
 

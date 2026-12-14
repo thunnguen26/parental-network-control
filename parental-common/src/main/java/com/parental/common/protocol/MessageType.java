@@ -43,5 +43,12 @@ public enum MessageType {
      * Phản hồi đồng ý/trạng thái phiên điều khiển (Mục 3.11): client báo
      * ACCEPTED/DECLINED/EXPIRED/STOPPED/REJECTED/UNAVAILABLE.
      */
-    INPUT_ACK
+    INPUT_ACK,
+
+    /**
+     * Trạng thái giám sát cảnh báo CHỈ-GIÁM-SÁT (Mục 3.12): server báo cho
+     * client biết đang/không giám sát để hiển thị minh bạch. Không chứa bằng
+     * chứng hay nội dung cảnh báo.
+     */
+    MONITOR_STATUS
 }

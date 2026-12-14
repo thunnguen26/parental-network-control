@@ -80,6 +80,21 @@ class ActionDispatcherTest {
         }
     }
 
+    @Test
+    @DisplayName("notifyUser chỉ hiển thị trạng thái, không phải lệnh enforcement")
+    void notifyUserShowsStatusOnly() {
+        MockAlertNotifier notifier = new MockAlertNotifier();
+        MockNetworkEnforcer enforcer = new MockNetworkEnforcer();
+        ActionDispatcher dispatcher = new ActionDispatcher(enforcer, notifier, null);
+
+        assertTrue(dispatcher.notifyUser(
+                "Giám sát hoạt động đang bật trên thiết bị này."));
+        assertEquals(1, notifier.messages.size());
+        assertFalse(notifier.messages.get(0).toLowerCase().contains("chặn"));
+        assertEquals(0, enforcer.pauseCount.get(),
+                "Thông báo trạng thái không được pause mạng");
+    }
+
     /** Stub collector ghi nhận status được sync. */
     private static final class StubMetricsCollector implements NetworkMetricsCollector {
         volatile String status = STATUS_ACTIVE;

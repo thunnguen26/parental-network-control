@@ -17,6 +17,7 @@ import org.slf4j.LoggerFactory;
 import com.parental.common.protocol.BaseMessage;
 import com.parental.common.protocol.JsonProtocolParser;
 import com.parental.common.protocol.MessageType;
+import com.parental.common.protocol.payload.MonitorStatusPayload;
 import com.parental.common.protocol.payload.UnpairPayload;
 import com.parental.server.db.ActivityDao;
 import com.parental.server.db.BlockedDomainDao;
@@ -26,6 +27,13 @@ import com.parental.server.db.DatabaseManager;
 import com.parental.server.db.MetricsDao;
 import com.parental.server.db.PairingDao;
 import com.parental.server.db.RuleDao;
+import com.parental.server.monitor.MonitorDao;
+import com.parental.server.monitor.MonitorRuleEngine;
+import com.parental.server.monitor.ai.DpapiGeminiKeyStore;
+import com.parental.server.monitor.ai.GeminiApi;
+import com.parental.server.monitor.ai.GeminiKeyStore;
+import com.parental.server.monitor.ai.GeminiMonitorAiAdvisor;
+import com.parental.server.monitor.ai.HttpGeminiApi;
 import com.parental.server.rules.RuleEvaluationEngine;
 
 /**
@@ -65,6 +73,16 @@ public class TcpServerEngine {
 
     /** Rule Engine (Task 4.2) — null khi chạy không database. */
     private RuleEvaluationEngine ruleEvaluationEngine;
+
+    /** Cảnh báo CHỈ-GIÁM-SÁT — null khi chạy không database. */
+    private MonitorDao monitorDao;
+    private MonitorRuleEngine monitorRuleEngine;
+    /** Gemini chỉ là tùy chọn AI; key lưu bằng DPAPI, không gửi xuống Client. */
+    private GeminiApi geminiApi;
+    private GeminiKeyStore geminiKeyStore;
+
+    /** Trạng thái giám sát đã phát gần nhất (null = chưa phát lần nào). */
+    private volatile Boolean lastBroadcastMonitorActive;
 
     /** Chu kỳ quét Rule Engine (giây) — cấu hình được qua setter, mặc định 30s. */
     private volatile long ruleScanIntervalSeconds = 30;
@@ -115,6 +133,21 @@ public class TcpServerEngine {
             this.pairingDao = new PairingDao(databaseManager);
             this.activityDao = new ActivityDao(databaseManager);
             this.blockedDomainDao = new BlockedDomainDao(databaseManager);
+            // MONITOR-ONLY: mặc định OFF mỗi lần Server khởi động mới —
+            // trạng thái bật tay KHÔNG được khôi phục âm thầm sau restart.
+            this.monitorDao = new MonitorDao(databaseManager);
+            this.monitorRuleEngine = new MonitorRuleEngine(monitorDao);
+            monitorDao.saveProfile(monitorRuleEngine.profile());
+            monitorRuleEngine.reloadConfig();
+
+            // AI tắt mặc định. Chỉ gọi Gemini khi quản trị viên bật AI, đã lưu
+            // key bằng DPAPI, đang trong thời gian giám sát và luật đã khớp.
+            this.geminiApi = new HttpGeminiApi();
+            this.geminiKeyStore = new DpapiGeminiKeyStore();
+            this.monitorRuleEngine.setAiAdvisor(new GeminiMonitorAiAdvisor(
+                    geminiApi, geminiKeyStore, () -> new GeminiMonitorAiAdvisor.Settings(
+                            monitorDao.loadProfile().aiEnabled(),
+                            monitorDao.loadAiSettings().model())));
         }
     }
 
@@ -147,7 +180,8 @@ public class TcpServerEngine {
         handlerPool = Executors.newFixedThreadPool(poolSize, namedThreadFactory("parental-client-handler"));
         sweeper = Executors.newSingleThreadScheduledExecutor(namedThreadFactory("parental-session-sweeper"));
         long sweepPeriod = Math.max(1, heartbeatTimeoutSeconds / 2);
-        sweeper.scheduleAtFixedRate(this::sweep, Math.max(1, heartbeatTimeoutSeconds), sweepPeriod, TimeUnit.SECONDS);
+        sweeper.scheduleAtFixedRate(this::maintenance, Math.max(1, heartbeatTimeoutSeconds),
+                Math.min(sweepPeriod, 30), TimeUnit.SECONDS);
 
         if (databaseManager != null) {
             // Task 4.2: Rule Engine tự phát COMMAND khi client vi phạm hạn mức
@@ -155,6 +189,11 @@ public class TcpServerEngine {
             ruleEvaluationEngine = new RuleEvaluationEngine(sessionManager,
                     ruleDao, metricsDao, commandLogDao, ruleScanIntervalSeconds);
             ruleEvaluationEngine.start();
+
+            // MONITOR-ONLY: nạp baseline/lựa chọn và bật job dọn bằng chứng
+            // 7 ngày. Engine này không có quyền gửi COMMAND/CONFIG_SYNC.
+            monitorRuleEngine.reloadConfig();
+            monitorRuleEngine.start();
 
             // Task 4.1: client OFFLINE khi disconnect (mọi lý do: EOF, sweep,
             // server shutdown — đều đi qua ClientSessionManager callbacks).
@@ -168,11 +207,23 @@ public class TcpServerEngine {
                     if (ruleEvaluationEngine != null) {
                         ruleEvaluationEngine.syncConfigToClient(session.getClientId());
                     }
+                    // Minh bạch: client biết đang/không giám sát cảnh báo.
+                    sendMonitorStatus(session);
                 }
 
                 @Override
                 public void onClientDisconnected(String clientId, DisconnectReason reason) {
                     clientDao.setStatus(clientId, "OFFLINE");
+                    // MONITOR-ONLY: chỉ ghi cảnh báo thiếu dữ liệu (GAP) nếu
+                    // tính năng đang bật và thiết bị được chọn. Không có
+                    // lệnh nào được gửi.
+                    monitorRuleEngine.onClientOffline(clientId);
+                }
+
+                @Override
+                public void onActivityReport(ClientSession session,
+                        com.parental.common.protocol.payload.ActivityReportPayload activity) {
+                    monitorRuleEngine.onActivityReport(session.getClientId(), activity);
                 }
             });
         }
@@ -211,6 +262,9 @@ public class TcpServerEngine {
         if (ruleEvaluationEngine != null) {
             ruleEvaluationEngine.stop();
         }
+        if (monitorRuleEngine != null) {
+            monitorRuleEngine.stop();
+        }
         // Đóng toàn bộ phiên TRƯỚC để đánh thức handler threads đang block trong readLine().
         sessionManager.closeAll(DisconnectReason.SERVER_SHUTDOWN);
         if (handlerPool != null) {
@@ -244,8 +298,48 @@ public class TcpServerEngine {
         log.info("Acceptor thread exited");
     }
 
-    private void sweep() {
+    private void maintenance() {
         sessionManager.sweepDeadSessions(heartbeatTimeoutSeconds);
+        checkMonitorStateChange();
+    }
+
+    private void checkMonitorStateChange() {
+        if (monitorRuleEngine == null) {
+            return;
+        }
+        boolean active = monitorRuleEngine.isActive();
+        Boolean last = lastBroadcastMonitorActive;
+        if (last == null || last != active) {
+            publishMonitorStatus();
+        }
+    }
+
+    /**
+     * Phát trạng thái giám sát hiện tại cho mọi client ONLINE (PROTOCOL.md
+     * Mục 3.12). Chỉ là trạng thái minh bạch, KHÔNG chứa bằng chứng/cảnh báo.
+     */
+    public void publishMonitorStatus() {
+        if (monitorRuleEngine == null) {
+            return;
+        }
+        boolean active = monitorRuleEngine.isActive();
+        sessionManager.broadcast(BaseMessage.of(MessageType.MONITOR_STATUS, SERVER_ID,
+                monitorStatusPayload(active)));
+        lastBroadcastMonitorActive = active;
+    }
+
+    private void sendMonitorStatus(ClientSession session) {
+        if (monitorRuleEngine == null || session == null) {
+            return;
+        }
+        session.send(BaseMessage.of(MessageType.MONITOR_STATUS, SERVER_ID,
+                monitorStatusPayload(monitorRuleEngine.isActive())));
+    }
+
+    private MonitorStatusPayload monitorStatusPayload(boolean active) {
+        return new MonitorStatusPayload(active,
+                monitorRuleEngine.profile().mode().name(),
+                monitorRuleEngine.profile().describeSchedule());
     }
 
     /** Cổng thực tế đang lắng nghe (hữu ích khi khởi tạo với port 0). */
@@ -298,6 +392,26 @@ public class TcpServerEngine {
     /** DAO danh sách tên miền bị chặn (null nếu engine chạy không DB). */
     public BlockedDomainDao getBlockedDomainDao() {
         return blockedDomainDao;
+    }
+
+    /** DAO cấu hình/bằng chứng cảnh báo chỉ-giám-sát (null nếu không DB). */
+    public MonitorDao getMonitorDao() {
+        return monitorDao;
+    }
+
+    /** Bộ luật cảnh báo chỉ-giám-sát (null nếu engine chạy không DB). */
+    public MonitorRuleEngine getMonitorRuleEngine() {
+        return monitorRuleEngine;
+    }
+
+    /** Client Gemini API (null nếu engine chạy không DB). */
+    public GeminiApi getGeminiApi() {
+        return geminiApi;
+    }
+
+    /** Kho key Gemini bảo vệ bằng DPAPI (null nếu engine chạy không DB). */
+    public GeminiKeyStore getGeminiKeyStore() {
+        return geminiKeyStore;
     }
 
     /**

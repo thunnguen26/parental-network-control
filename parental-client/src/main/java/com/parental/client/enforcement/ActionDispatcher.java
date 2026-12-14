@@ -226,6 +226,17 @@ public class ActionDispatcher {
      * phục mạng qua {@link NetworkEnforcer#cleanup()} — không để lại máy con
      * trong trạng thái mất mạng vĩnh viễn. Không ném exception.
      */
+    /**
+     * Hiển thị thông báo trạng thái cho người dùng máy (không phải lệnh
+     * enforcement). Dùng cho MONITOR_STATUS: chỉ báo đang/không giám sát,
+     * không chứa bằng chứng.
+     *
+     * @return true nếu hiển thị qua kênh GUI
+     */
+    public boolean notifyUser(String message) {
+        return alertNotifier.notify(message);
+    }
+
     public void cleanup() {
         try {
             enforcer.cleanup();

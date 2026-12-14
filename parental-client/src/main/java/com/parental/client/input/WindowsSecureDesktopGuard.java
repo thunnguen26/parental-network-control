@@ -1,34 +1,32 @@
 package com.parental.client.input;
 
 import java.util.Locale;
-import java.util.stream.Stream;
+
+import com.sun.jna.Memory;
+import com.sun.jna.Native;
+import com.sun.jna.Pointer;
+import com.sun.jna.ptr.IntByReference;
+import com.sun.jna.win32.StdCallLibrary;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * Phát hiện thô nhưng an toàn rằng Windows đang ở màn hình khóa/UAC (desktop
- * bảo mật) để KHÔNG gửi input.
+ * Kiểm tra desktop đang nhận input trên Windows để không gửi input vào màn
+ * hình khóa/UAC.
  *
- * <p>Chỉ đọc danh sách tiến trình hiện có, không can thiệp, không yêu cầu
- * quyền Administrator và tuyệt đối không tìm cách vượt qua cơ chế bảo vệ của
- * hệ điều hành. Khi Windows chuyển sang desktop bảo mật, {@code LogonUI.exe}
- * (màn hình khóa/đăng nhập), {@code LockApp.exe} (lock screen) hoặc
- * {@code consent.exe} (hộp thoại UAC) xuất hiện. Nếu không đọc được thông tin
- * tiến trình, guard trả {@code false} — Robot vẫn bị Windows chặn tự nhiên
- * trên desktop bảo mật; guard chỉ là lớp phòng thủ bổ sung.</p>
+ * <p>Chỉ đọc tên input desktop hiện hành qua Win32. Không quét tiến trình của
+ * các session Windows khác và không tìm cách chuyển desktop hay vượt UAC.
+ * Chỉ desktop {@code Default} được xem là tương tác; desktop khác hoặc lỗi
+ * kiểm tra đều từ chối điều khiển.</p>
  *
- * <p><b>Sửa 12/2026:</b> trước đây guard tìm chuỗi {@code "consent.exe"} ở
- * BẤT KỲ đâu trong command line, nên một tiến trình có đường dẫn/đối số chứa
- * chuỗi đó (ví dụ URL hoặc tên file) bị coi là desktop bảo mật → mọi yêu cầu
- * điều khiển trả {@code UNAVAILABLE} vĩnh viễn. Nay chỉ so khớp TÊN FILE thực
- * thi (basename) của trường {@code command} hoặc token đầu tiên của
- * {@code commandLine}.</p>
  */
 final class WindowsSecureDesktopGuard {
 
+    private static final Logger log = LoggerFactory.getLogger(WindowsSecureDesktopGuard.class);
     private static final long CACHE_MS = 800L;
-
-    private static final String LOGONUI = "logonui.exe";
-    private static final String LOCKAPP = "lockapp.exe";
-    private static final String CONSENT = "consent.exe";
+    private static final int DESKTOP_READOBJECTS = 0x0001;
+    private static final int UOI_NAME = 2;
+    private static final int DESKTOP_NAME_BUFFER_BYTES = 512;
 
     private static volatile long lastCheckMs;
     private static volatile boolean lastResult;
@@ -44,68 +42,65 @@ final class WindowsSecureDesktopGuard {
         if (now - lastCheckMs < CACHE_MS) {
             return lastResult;
         }
-        boolean detected = scan();
+        boolean detected = !isInteractiveInputDesktop();
         lastResult = detected;
         lastCheckMs = now;
         return detected;
     }
 
-    private static boolean scan() {
-        try (Stream<ProcessHandle> processes = ProcessHandle.allProcesses()) {
-            return processes.anyMatch(WindowsSecureDesktopGuard::isSecureProcess);
-        } catch (RuntimeException e) {
+    private static boolean isInteractiveInputDesktop() {
+        User32Desktop user32 = null;
+        Pointer desktop = null;
+        try {
+            user32 = User32Desktop.INSTANCE;
+            desktop = user32.OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if (desktop == null || Pointer.nativeValue(desktop) == 0) {
+                log.warn("Cannot open current Windows input desktop; remote input remains unavailable");
+                return false;
+            }
+
+            Memory nameBuffer = new Memory(DESKTOP_NAME_BUFFER_BYTES);
+            IntByReference requiredBytes = new IntByReference();
+            if (user32.GetUserObjectInformationW(desktop, UOI_NAME, nameBuffer,
+                    (int) nameBuffer.size(), requiredBytes) == 0) {
+                log.warn("Cannot read current Windows input desktop name; remote input remains unavailable");
+                return false;
+            }
+
+            String desktopName = nameBuffer.getWideString(0);
+            boolean interactive = isInteractiveDesktopName(desktopName);
+            if (!interactive) {
+                log.info("Remote input disabled on Windows desktop '{}'", desktopName);
+            }
+            return interactive;
+        } catch (LinkageError | RuntimeException e) {
+            log.warn("Cannot inspect current Windows input desktop; remote input remains unavailable: {}",
+                    e.getMessage());
             return false;
+        } finally {
+            if (user32 != null && desktop != null && Pointer.nativeValue(desktop) != 0) {
+                try {
+                    user32.CloseDesktop(desktop);
+                } catch (LinkageError | RuntimeException e) {
+                    log.debug("Could not close Windows input desktop handle: {}", e.getMessage());
+                }
+            }
         }
     }
 
-    private static boolean isSecureProcess(ProcessHandle handle) {
-        ProcessHandle.Info info = handle.info();
-        return isSecureDesktopProcess(
-                info.command().orElse(""),
-                info.commandLine().orElse(""));
+    static boolean isInteractiveDesktopName(String desktopName) {
+        return desktopName != null && "Default".equalsIgnoreCase(desktopName.trim());
     }
 
-    /**
-     * Quyết định một tiến trình có phải desktop bảo mật không — tách thành hàm
-     * thuần để test không cần Windows/ProcessHandle.
-     */
-    static boolean isSecureDesktopProcess(String command, String commandLine) {
-        if (matchesSecureExecutable(command)) {
-            return true;
-        }
-        String executable = firstToken(commandLine);
-        return matchesSecureExecutable(executable);
-    }
+    private interface User32Desktop extends StdCallLibrary {
+        User32Desktop INSTANCE = Native.load("user32", User32Desktop.class);
 
-    /** Token đầu tiên của command line (bỏ dấu nháy bao quanh đường dẫn). */
-    static String firstToken(String commandLine) {
-        if (commandLine == null) {
-            return "";
-        }
-        String trimmed = commandLine.trim();
-        if (trimmed.isEmpty()) {
-            return "";
-        }
-        if (trimmed.startsWith("\"")) {
-            int end = trimmed.indexOf('"', 1);
-            return end > 0 ? trimmed.substring(1, end) : trimmed.substring(1);
-        }
-        int space = trimmed.indexOf(' ');
-        return space > 0 ? trimmed.substring(0, space) : trimmed;
-    }
+        Pointer OpenInputDesktop(int flags, int inherit, int desiredAccess);
 
-    /**
-     * Đường dẫn/tên file thực thi có phải 1 trong 3 chương trình bảo mật không.
-     * Chỉ so sánh basename — {@code ".../?q=consent.exe"} không còn khớp.
-     */
-    static boolean matchesSecureExecutable(String commandOrPath) {
-        if (commandOrPath == null || commandOrPath.isBlank()) {
-            return false;
-        }
-        String lower = commandOrPath.trim().toLowerCase(Locale.ROOT).replace('\\', '/');
-        int slash = lower.lastIndexOf('/');
-        String name = slash >= 0 ? lower.substring(slash + 1) : lower;
-        return name.equals(LOGONUI) || name.equals(LOCKAPP) || name.equals(CONSENT);
+        int GetUserObjectInformationW(Pointer handle, int index, Pointer buffer,
+                                      int length, IntByReference requiredBytes);
+
+        int CloseDesktop(Pointer handle);
     }
 
     private static boolean isWindows() {
