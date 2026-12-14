@@ -82,9 +82,9 @@ public class WindowsActivityCollector implements ActivityCollector {
      *   <li><b>UIA Foreground thật</b>: {@code FocusedElement} → tên + PID
      *       (tên rỗng → đi ngược cây cha ≤ 6 cấp).</li>
      *   <li><b>Address Bar (Mở rộng 10)</b>: nếu tiến trình là trình duyệt,
-     *       tìm Edit control của thanh địa chỉ (đi ngược lên window gốc rồi
-     *       {@code FindFirst(TreeScope.Descendants, ControlType.Edit)}) — đọc
-     *       URL qua {@code ValuePattern.Value}. Xuất 3 trường
+     *       đi lên cửa sổ trình duyệt gần nhất, duyệt các Edit control trong
+     *       toàn cửa sổ và chọn giá trị không rỗng có dạng URL/domain (không
+     *       mặc định Edit đầu tiên là thanh địa chỉ). Xuất 3 trường
      *       {@code process|title|urlOrDomain} khi có URL; 2 trường
      *       {@code process|title} khi không.</li>
      *   <li><b>Fallback Get-Process</b>: UIA lỗi/không xác định được → tiến
@@ -122,20 +122,29 @@ public class WindowsActivityCollector implements ActivityCollector {
             + "        try {\n"
             + "          $root = $f\n"
             + "          $depth2 = 0\n"
-            + "          while ($depth2 -lt 6) {\n"
+            + "          while ($depth2 -lt 16 -and $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) {\n"
             + "            $parent = $walker.GetParent($root)\n"
             + "            if ($null -eq $parent) { break }\n"
             + "            $root = $parent\n"
             + "            $depth2++\n"
             + "          }\n"
-            + "          $cond = New-Object System.Windows.Automation.PropertyCondition(" 
-            + "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, " 
+            + "          if ($root.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window) {\n"
+            + "            $cond = New-Object System.Windows.Automation.PropertyCondition("
+            + "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
             + "[System.Windows.Automation.ControlType]::Edit)\n"
-            + "          $edit = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)\n"
-            + "          if ($edit) {\n"
-            + "            $vp = $null\n"
-            + "            if ($edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {\n"
-            + "              $url = $vp.Value\n"
+            + "            $edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)\n"
+            + "            foreach ($candidate in $edits) {\n"
+            + "              try {\n"
+            + "                $vp = $null\n"
+            + "                if ($candidate.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {\n"
+            + "                  $candidateUrl = ([string]$vp.Value).Trim()\n"
+            + "                  $looksLikeDomain = $candidateUrl -match '^(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}(?:/.*)?$'\n"
+            + "                  if (-not [string]::IsNullOrWhiteSpace($candidateUrl) -and -not $candidateUrl.Contains(' ') -and ($candidateUrl.Contains('://') -or $looksLikeDomain)) {\n"
+            + "                    $url = $candidateUrl\n"
+            + "                    break\n"
+            + "                  }\n"
+            + "                }\n"
+            + "              } catch { }\n"
             + "            }\n"
             + "          }\n"
             + "        } catch { }\n"

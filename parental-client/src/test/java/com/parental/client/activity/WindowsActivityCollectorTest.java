@@ -205,15 +205,24 @@ class WindowsActivityCollectorTest {
     }
 
     @Test
-    @DisplayName("PS_SCRIPT: tìm Edit control + ValuePattern đọc URL khi là trình duyệt")
-    void psScriptReadsAddressBarViaUia() {
+    @DisplayName("PS_SCRIPT: chọn Edit có giá trị URL/domain thay vì mặc định Edit đầu tiên")
+    void psScriptSelectsUrlLikeEditValue() {
         String script = WindowsActivityCollector.PS_SCRIPT;
 
         assertTrue(script.contains("ControlType]::Edit"),
-                "Tìm Edit control = thanh địa chỉ");
+                "Duyệt các Edit control trong UIA tree");
         assertTrue(script.contains("ValuePattern"),
                 "Đọc URL qua ValuePattern.Value");
-        assertTrue(script.contains("FindFirst"), "Duyệt tìm control trong cây UIA");
+        assertTrue(script.contains("$root.FindAll"),
+                "Không giả định Edit đầu tiên là thanh địa chỉ");
+        assertTrue(script.contains("$root.Current.ControlType -eq "
+                        + "[System.Windows.Automation.ControlType]::Window"),
+                "Tìm trong toàn bộ cửa sổ trình duyệt để bao gồm toolbar");
+        assertTrue(script.contains("$candidateUrl.Contains('://')")
+                        && script.contains("$looksLikeDomain"),
+                "Chỉ chọn giá trị trông giống URL/domain");
+        assertFalse(script.contains("$root.FindFirst"),
+                "Không dừng ở Edit đầu tiên có thể rỗng");
         assertTrue(script.contains("$isBrowser"), "Chỉ đục address bar khi là trình duyệt");
         assertTrue(script.contains("$pn + '|' + $name + '|' + $url"),
                 "Xuất 3 trường khi có URL");
