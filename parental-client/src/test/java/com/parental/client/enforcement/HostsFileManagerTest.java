@@ -386,6 +386,37 @@ class HostsFileManagerTest {
     }
 
     @Test
+    @DisplayName("Không flush được DNS cache → dnsRefreshed=false (không coi là chặn ngay)")
+    void dnsFlushFailureIsReported() throws Exception {
+        HostsFileManager manager = new HostsFileManager(tempDir.resolve("hosts-dns")) {
+            @Override
+            public boolean flushDnsCache() {
+                return false;
+            }
+        };
+
+        HostsFileManager.ApplyResult result =
+                manager.applyBlockedDomainsDetailed(List.of("tiktok.com"));
+
+        assertTrue(result.applied(), "Hosts vẫn ghi được + xác minh");
+        assertFalse(result.dnsRefreshed(),
+                "Flush thất bại → tên miền đã cache có thể còn truy cập, không phải APPLIED");
+        assertTrue(result.message().contains("DNS=FLUSH FAILED"), result.message());
+    }
+
+    @Test
+    @DisplayName("Ghi hosts xong đọc lại xác minh được marker + domain đầu tiên")
+    void readBackVerificationSucceeds() throws Exception {
+        HostsFileManager manager = newManager(OS_LIKE_CONTENT);
+
+        HostsFileManager.ApplyResult result =
+                manager.applyBlockedDomainsDetailed(List.of("facebook.com"));
+
+        assertTrue(result.applied(), result.message());
+        assertTrue(result.message().contains("hosts=applied"), result.message());
+    }
+
+    @Test
     @DisplayName("File hosts chưa tồn tại: apply tự tạo file với block marker")
     void applyCreatesMissingHostsFile() throws Exception {
         HostsFileManager manager = newManager(null); // file chưa tồn tại

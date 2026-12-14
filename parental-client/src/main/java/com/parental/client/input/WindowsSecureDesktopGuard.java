@@ -14,10 +14,21 @@ import java.util.stream.Stream;
  * {@code consent.exe} (hộp thoại UAC) xuất hiện. Nếu không đọc được thông tin
  * tiến trình, guard trả {@code false} — Robot vẫn bị Windows chặn tự nhiên
  * trên desktop bảo mật; guard chỉ là lớp phòng thủ bổ sung.</p>
+ *
+ * <p><b>Sửa 12/2026:</b> trước đây guard tìm chuỗi {@code "consent.exe"} ở
+ * BẤT KỲ đâu trong command line, nên một tiến trình có đường dẫn/đối số chứa
+ * chuỗi đó (ví dụ URL hoặc tên file) bị coi là desktop bảo mật → mọi yêu cầu
+ * điều khiển trả {@code UNAVAILABLE} vĩnh viễn. Nay chỉ so khớp TÊN FILE thực
+ * thi (basename) của trường {@code command} hoặc token đầu tiên của
+ * {@code commandLine}.</p>
  */
 final class WindowsSecureDesktopGuard {
 
     private static final long CACHE_MS = 800L;
+
+    private static final String LOGONUI = "logonui.exe";
+    private static final String LOCKAPP = "lockapp.exe";
+    private static final String CONSENT = "consent.exe";
 
     private static volatile long lastCheckMs;
     private static volatile boolean lastResult;
@@ -49,30 +60,52 @@ final class WindowsSecureDesktopGuard {
 
     private static boolean isSecureProcess(ProcessHandle handle) {
         ProcessHandle.Info info = handle.info();
-        String command = info.command().orElse("");
-        if (isSecureExecutable(command)) {
+        return isSecureDesktopProcess(
+                info.command().orElse(""),
+                info.commandLine().orElse(""));
+    }
+
+    /**
+     * Quyết định một tiến trình có phải desktop bảo mật không — tách thành hàm
+     * thuần để test không cần Windows/ProcessHandle.
+     */
+    static boolean isSecureDesktopProcess(String command, String commandLine) {
+        if (matchesSecureExecutable(command)) {
             return true;
         }
-        return info.commandLine()
-                .map(WindowsSecureDesktopGuard::containsSecureExecutable)
-                .orElse(false);
+        String executable = firstToken(commandLine);
+        return matchesSecureExecutable(executable);
     }
 
-    private static boolean containsSecureExecutable(String commandLine) {
-        String lower = commandLine.toLowerCase(Locale.ROOT);
-        return lower.contains("logonui.exe") || lower.contains("lockapp.exe")
-                || lower.contains("consent.exe");
+    /** Token đầu tiên của command line (bỏ dấu nháy bao quanh đường dẫn). */
+    static String firstToken(String commandLine) {
+        if (commandLine == null) {
+            return "";
+        }
+        String trimmed = commandLine.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        if (trimmed.startsWith("\"")) {
+            int end = trimmed.indexOf('"', 1);
+            return end > 0 ? trimmed.substring(1, end) : trimmed.substring(1);
+        }
+        int space = trimmed.indexOf(' ');
+        return space > 0 ? trimmed.substring(0, space) : trimmed;
     }
 
-    private static boolean isSecureExecutable(String command) {
-        if (command == null || command.isBlank()) {
+    /**
+     * Đường dẫn/tên file thực thi có phải 1 trong 3 chương trình bảo mật không.
+     * Chỉ so sánh basename — {@code ".../?q=consent.exe"} không còn khớp.
+     */
+    static boolean matchesSecureExecutable(String commandOrPath) {
+        if (commandOrPath == null || commandOrPath.isBlank()) {
             return false;
         }
-        String lower = command.toLowerCase(Locale.ROOT).replace('\\', '/');
+        String lower = commandOrPath.trim().toLowerCase(Locale.ROOT).replace('\\', '/');
         int slash = lower.lastIndexOf('/');
         String name = slash >= 0 ? lower.substring(slash + 1) : lower;
-        return name.equals("logonui.exe") || name.equals("lockapp.exe")
-                || name.equals("consent.exe");
+        return name.equals(LOGONUI) || name.equals(LOCKAPP) || name.equals(CONSENT);
     }
 
     private static boolean isWindows() {

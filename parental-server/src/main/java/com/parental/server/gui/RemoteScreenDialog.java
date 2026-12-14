@@ -386,6 +386,10 @@ public final class RemoteScreenDialog extends JDialog {
                 controlStatusLabel.setText("ĐANG ĐIỀU KHIỂN — nhấp vào hình để dùng bàn phím; "
                         + "nhấn Dừng để kết thúc ngay.");
                 controlStatusLabel.setForeground(new java.awt.Color(0x15, 0x80, 0x3D));
+                // Nút điều khiển đang giữ focus sau cú nhấp; nếu không chuyển
+                // focus sang vùng ảnh thì mọi phím gõ sẽ vào nút (Space/Enter
+                // còn có thể dừng phiên) — bàn phím trông như "không hoạt động".
+                imagePanel.requestFocusInWindow();
             }
             default -> {
                 controlButton.setText("Điều khiển chuột/bàn phím");
@@ -398,7 +402,8 @@ public final class RemoteScreenDialog extends JDialog {
 
     /** Gắn listener chuột/bàn phím — chỉ gửi khi phiên đang ACTIVE. */
     private void installInputCapture() {
-        imagePanel.setFocusable(true);
+        // TAB/Shift+TAB phải tới Client, không đổi focus trong dialog.
+        imagePanel.enableRemoteKeyCapture();
         MouseInputAdapter mouse = new MouseInputAdapter() {
             @Override
             public void mousePressed(java.awt.event.MouseEvent event) {

@@ -30,7 +30,7 @@ public final class ClientConfig {
     /** Chu kỳ gửi METRICS_REPORT mặc định (Task 3.1). */
     public static final long DEFAULT_METRICS_INTERVAL_MS = 5_000;
     /** Chu kỳ gửi ACTIVITY_REPORT mặc định (Activity Monitoring — PROTOCOL.md Mục 3.9). */
-    public static final long DEFAULT_ACTIVITY_INTERVAL_MS = 10_000;
+    public static final long DEFAULT_ACTIVITY_INTERVAL_MS = 5_000;
     public static final long DEFAULT_INITIAL_RECONNECT_DELAY_MS = 1_000;
     public static final long DEFAULT_MAX_RECONNECT_DELAY_MS = 30_000;
 

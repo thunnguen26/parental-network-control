@@ -1,11 +1,13 @@
 package com.parental.client.app;
 
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Path;
 
 import javax.swing.SwingUtilities;
 
 import com.parental.client.activity.ActivityCollector;
+import com.parental.client.activity.BrowserDomainBridge;
 import com.parental.client.activity.LinuxActivityCollector;
 import com.parental.client.activity.WindowsActivityCollector;
 import com.parental.client.config.ClientConfig;
@@ -61,6 +63,11 @@ public class ClientApp {
     static boolean isLinux() {
         String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
         return osName.contains("linux");
+    }
+
+    private static boolean isWindows() {
+        String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        return osName.contains("win");
     }
 
     public static void main(String[] args) {
@@ -143,12 +150,31 @@ public class ClientApp {
         WindowsNetshEnforcer enforcer = new WindowsNetshEnforcer();
         enforcer.cleanupStaleRulesOnStartup();
 
-        TcpClientEngine clientEngine = buildEngine(config, identityManager, () ->
-                SwingUtilities.invokeLater(() -> showPairingUiAfterUnpair(identityManager)),
-                processBlocker, enforcer);
+        BrowserDomainBridge browserDomainBridge = null;
+        if (isWindows()) {
+            try {
+                browserDomainBridge = BrowserDomainBridge.startDefault();
+            } catch (IOException e) {
+                log.error("Chromium domain bridge could not start; domain reporting is unavailable: {}",
+                        e.getMessage());
+            }
+        }
+        BrowserDomainBridge activeBrowserDomainBridge = browserDomainBridge;
+
+        Runnable unpairListener = () -> {
+            if (activeBrowserDomainBridge != null) {
+                activeBrowserDomainBridge.close();
+            }
+            SwingUtilities.invokeLater(() -> showPairingUiAfterUnpair(identityManager));
+        };
+        TcpClientEngine clientEngine = buildEngine(config, identityManager, unpairListener,
+                processBlocker, enforcer, activeBrowserDomainBridge);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             log.info("Shutting down client agent...");
+            if (activeBrowserDomainBridge != null) {
+                activeBrowserDomainBridge.close();
+            }
             processBlocker.stopWatchdog(); // dừng watchdog quét kill
             clientEngine.stop();
         }, "client-shutdown-hook"));
@@ -235,7 +261,8 @@ public class ClientApp {
                                                ClientIdentityManager identityManager,
                                                Runnable unpairListener,
                                                com.parental.client.enforcement.ProcessBlockerManager processBlocker,
-                                               WindowsNetshEnforcer enforcer) {
+                                               WindowsNetshEnforcer enforcer,
+                                               BrowserDomainBridge browserDomainBridge) {
         SystemTrayAlertNotifier notifier = new SystemTrayAlertNotifier();
         // Chọn collector THEO HỆ ĐIỀU HÀNH (Linux chạy được cả khi OSHI JNI lỗi):
         //   - Linux   → /proc/net/dev (bỏ lo, delta mỗi chu kỳ) + xdotool/fallback ps.
@@ -245,7 +272,8 @@ public class ClientApp {
                 : new OshiNetworkMetricsCollector();
         ActivityCollector activityCollector = isLinux()
                 ? new LinuxActivityCollector()
-                : new WindowsActivityCollector();
+                : new WindowsActivityCollector(browserDomainBridge == null
+                        ? processName -> "" : browserDomainBridge::getCurrentDomain);
         // Vô hiệu hóa DoH/QUIC của trình duyệt — hosts enforcement có hiệu lực thật:
         // mỗi lần áp/clear danh sách chặn, khóa/mở đường lách (DoH registry + QUIC UDP 443)
         // rồi flush DNS/NetBIOS cache để kết nối MỚI giải mã lại qua hosts.

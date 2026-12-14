@@ -10,6 +10,17 @@ import org.junit.jupiter.api.Test;
 class ScreenImagePanelTest {
 
     @Test
+    void remoteKeyCaptureForwardsTabInsteadOfTraversal() {
+        ScreenImagePanel panel = new ScreenImagePanel(new java.awt.Dimension(320, 200), "x");
+
+        panel.enableRemoteKeyCapture();
+
+        assertTrue(panel.isFocusable(), "panel phải nhận focus để nhận phím");
+        org.junit.jupiter.api.Assertions.assertFalse(panel.getFocusTraversalKeysEnabled(),
+                "TAB/Shift+TAB phải được gửi tới Client, không đổi focus trong dialog");
+    }
+
+    @Test
     void fitsWidescreenImageWithoutCropping() {
         Rectangle bounds = ScreenImagePanel.fitBounds(1920, 1080, 800, 600);
 

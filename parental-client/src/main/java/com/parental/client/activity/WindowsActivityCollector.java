@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -175,14 +176,31 @@ public class WindowsActivityCollector implements ActivityCollector {
             "applicationframehost", "textinputhost", "runtimebroker", "widgetservice");
 
     private final boolean windowsOs;
+    private final Function<String, String> browserDomainProvider;
+
+    /**
+     * Trạng thái chẩn đoán gần nhất của nguồn domain (chỉ để log khi ĐỔI,
+     * tránh log mỗi 5 giây). Không bao giờ chứa hostname.
+     */
+    private volatile String lastDomainSourceState = "";
 
     public WindowsActivityCollector() {
-        this(detectWindows());
+        this(detectWindows(), processName -> "");
+    }
+
+    public WindowsActivityCollector(Function<String, String> browserDomainProvider) {
+        this(detectWindows(), browserDomainProvider);
     }
 
     /** Constructor test: cho phép giả lập hệ điều hành. */
     WindowsActivityCollector(boolean windowsOs) {
+        this(windowsOs, processName -> "");
+    }
+
+    WindowsActivityCollector(boolean windowsOs, Function<String, String> browserDomainProvider) {
         this.windowsOs = windowsOs;
+        this.browserDomainProvider = browserDomainProvider == null
+                ? processName -> "" : browserDomainProvider;
     }
 
     private static boolean detectWindows() {
@@ -233,7 +251,10 @@ public class WindowsActivityCollector implements ActivityCollector {
                         exitCode, summarize(stderrText));
                 return emptyPayload();
             }
-            return parseOutput(stdout.toString());
+            ActivityReportPayload payload = applyBrowserDomain(
+                    parseOutput(stdout.toString()), browserDomainProvider);
+            logDomainSource(payload);
+            return payload;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return emptyPayload();
@@ -399,6 +420,61 @@ public class WindowsActivityCollector implements ActivityCollector {
                 .toList();
         return new ActivityReportPayload(active.title(), active.processName() + ".exe",
                 active.url(), topProcesses, System.currentTimeMillis());
+    }
+
+    /**
+     * Supported Chromium browser extensions are authoritative and supply only
+     * a hostname. Do not fall back to UIA's full address-bar value when an
+     * extension is off.
+     */
+    static ActivityReportPayload applyBrowserDomain(
+            ActivityReportPayload activity, Function<String, String> domainProvider) {
+        if (activity == null
+                || BrowserDomainBridge.browserIdForProcess(activity.activeProcessName()) == null) {
+            return activity;
+        }
+        String domain = domainProvider == null
+                ? "" : domainProvider.apply(activity.activeProcessName());
+        return new ActivityReportPayload(
+                activity.activeWindowTitle(),
+                activity.activeProcessName(),
+                domain == null ? "" : domain,
+                activity.topProcesses(),
+                activity.timestamp());
+    }
+
+    /**
+     * Ghi log trạng thái nguồn domain của tiến trình foreground khi trạng thái
+     * ĐỔI. Chỉ ghi tên profile/tiến trình và việc có domain hay không — TUYỆT
+     * ĐỐI không ghi hostname, path hay tiêu đề (bảo vệ lịch sử duyệt web).
+     * Mục đích: phân biệt “extension không gửi” với “Client tra sai profile”
+     * hoặc “Client không nạp code mới” khi Dashboard trống domain.
+     */
+    private void logDomainSource(ActivityReportPayload activity) {
+        if (activity == null || UNKNOWN.equals(activity.activeProcessName())) {
+            return;
+        }
+        String browserId = BrowserDomainBridge.browserIdForProcess(activity.activeProcessName());
+        boolean hasDomain = browserId != null && activity.activeUrlOrDomain() != null
+                && !activity.activeUrlOrDomain().isEmpty();
+        String state = browserId == null
+                ? "non-browser:" + activity.activeProcessName()
+                : browserId + (hasDomain ? ":domain" : ":none");
+        if (state.equals(lastDomainSourceState)) {
+            return;
+        }
+        lastDomainSourceState = state;
+        if (browserId == null) {
+            log.debug("Activity domain source: foreground process {} does not use a browser extension",
+                    activity.activeProcessName());
+        } else if (hasDomain) {
+            log.info("Activity domain source: profile={} supplied a fresh domain", browserId);
+        } else {
+            log.info("Activity domain source: profile={} has NO fresh domain yet "
+                    + "(extension not installed/off in this browser, wrong browser profile "
+                    + "selected in the extension popup, Client not rebuilt/restarted, "
+                    + "or bridge not listening on 127.0.0.1:8765)", browserId);
+        }
     }
 
     /**

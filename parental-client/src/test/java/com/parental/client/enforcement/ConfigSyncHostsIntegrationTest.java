@@ -88,7 +88,12 @@ class ConfigSyncHostsIntegrationTest {
         return engine;
     }
 
-    /** Hosts + bypass fake: mọi lệnh reg/netsh coi như thành công, không chạm máy thật. */
+    /**
+     * Hosts + bypass fake: mọi lệnh reg/netsh coi như thành công, không chạm
+     * máy thật. Flush DNS cũng giả lập thành công vì môi trường test có thể
+     * không elevated (`ipconfig /flushdns` trả 1) — trường hợp flush lỗi được
+     * kiểm tra riêng ở {@link HostsFileManagerTest}.
+     */
     private HostsFileManager newHostsManager(Path hostsFile) {
         BrowserBypassEnforcer bypass = new BrowserBypassEnforcer(true) {
             @Override
@@ -96,7 +101,12 @@ class ConfigSyncHostsIntegrationTest {
                 return true;
             }
         };
-        return new HostsFileManager(hostsFile, bypass);
+        return new HostsFileManager(hostsFile, bypass) {
+            @Override
+            public boolean flushDnsCache() {
+                return true;
+            }
+        };
     }
 
     private static void awaitCondition(String description, long timeoutMs,
@@ -236,6 +246,147 @@ class ConfigSyncHostsIntegrationTest {
         });
         assertTrue(Files.readString(hostsFile).contains("127.0.0.1  localhost"),
                 "Nội dung hosts gốc phải được bảo toàn");
+    }
+
+    @Test
+    @DisplayName("BLOCK_PROCESS: Server nhận ACK kèm commandStatus (kết quả kill thật)")
+    void blockProcessAckCarriesRealKillResult() throws Exception {
+        String clientId = "block-ack-client";
+        ProcessBlockerManager blocker = new ProcessBlockerManager(
+                tempDir.resolve("blocked-ack.json"), false) {
+            @Override
+            public BlockResult blockProcessDetailed(String processName) {
+                return new BlockResult(true, KillResult.KILLED);
+            }
+        };
+        NetworkEnforcer enforcer = new NetworkEnforcer() {
+            @Override
+            public boolean pauseNetwork() {
+                return true;
+            }
+
+            @Override
+            public boolean resumeNetwork() {
+                return true;
+            }
+
+            @Override
+            public String getNetworkStatus() {
+                return STATUS_ACTIVE;
+            }
+
+            @Override
+            public void cleanup() {
+                // no-op test
+            }
+        };
+        ActionDispatcher dispatcher = new ActionDispatcher(enforcer,
+                message -> true, null, blocker);
+
+        ClientConfig config = ClientConfig.builder()
+                .serverHost("127.0.0.1")
+                .serverPort(serverEngine.getPort())
+                .clientId(clientId)
+                .deviceToken("token-" + clientId)
+                .activityIntervalMs(0)
+                .build();
+        serverEngine.getClientDao().saveDeviceToken(clientId, "token-" + clientId);
+        clientEngine = new TcpClientEngine(config, deviceInfoCollector, parser,
+                new ServerCommandHandler() { }, null, null, dispatcher);
+        clientEngine.start();
+        awaitCondition("client ONLINE", AWAIT_TIMEOUT_MS, () ->
+                "ONLINE".equals(serverEngine.getClientDao().getStatus(clientId)));
+
+        String commandId = serverEngine.getRuleEvaluationEngine().blockProcess(clientId, "somegame.exe");
+        assertTrue(commandId != null, "Client online → phải gửi được lệnh");
+
+        awaitCondition("server nhận ACK kèm commandStatus", AWAIT_TIMEOUT_MS, () -> {
+            var session = serverEngine.getSessionManager().get(clientId);
+            return session != null && "KILLED".equals(session.getLastCommandStatus());
+        });
+        var session = serverEngine.getSessionManager().get(clientId);
+        assertTrue(session.getLastCommandMessage() != null
+                        && !session.getLastCommandMessage().isBlank(),
+                "Server phải có mô tả kết quả thật để hiển thị");
+    }
+
+    @Test
+    @DisplayName("CONFIG_SYNC chậm KHÔNG chặn luồng đọc: heartbeat vẫn được ACK trong lúc áp dụng")
+    void slowConfigApplyDoesNotBlockReader() throws Exception {
+        Path hostsFile = tempDir.resolve("hosts-slow");
+        HostsFileManager slowManager = new HostsFileManager(hostsFile,
+                new BrowserBypassEnforcer(true) {
+                    @Override
+                    boolean execute(String... command) {
+                        return true;
+                    }
+                }) {
+            @Override
+            public ApplyResult applyBlockedDomainsDetailed(List<String> domains) {
+                try {
+                    Thread.sleep(3_000); // giả lập reg/netsh/ipconfig chậm
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return super.applyBlockedDomainsDetailed(domains);
+            }
+
+            @Override
+            public boolean flushDnsCache() {
+                return true;
+            }
+        };
+        NetworkEnforcer enforcer = new NetworkEnforcer() {
+            @Override
+            public boolean pauseNetwork() {
+                return true;
+            }
+
+            @Override
+            public boolean resumeNetwork() {
+                return true;
+            }
+
+            @Override
+            public String getNetworkStatus() {
+                return STATUS_ACTIVE;
+            }
+
+            @Override
+            public void cleanup() {
+                // no-op test
+            }
+        };
+        ActionDispatcher dispatcher = new ActionDispatcher(enforcer, message -> true, null, null);
+        String clientId = "blacklist-client-slow";
+
+        ClientConfig config = ClientConfig.builder()
+                .serverHost("127.0.0.1")
+                .serverPort(serverEngine.getPort())
+                .clientId(clientId)
+                .deviceToken("token-" + clientId)
+                .activityIntervalMs(0)
+                .build();
+        serverEngine.getClientDao().saveDeviceToken(clientId, "token-" + clientId);
+        clientEngine = new TcpClientEngine(config, deviceInfoCollector, parser,
+                new ServerCommandHandler() { }, null, slowManager, dispatcher);
+        clientEngine.start();
+        awaitCondition("client ONLINE", AWAIT_TIMEOUT_MS, () ->
+                "ONLINE".equals(serverEngine.getClientDao().getStatus(clientId)));
+
+        serverEngine.getBlockedDomainDao().setBlockedDomains(clientId, List.of("facebook.com"));
+        assertTrue(serverEngine.pushConfigSync(clientId));
+        Thread.sleep(500); // CONFIG_SYNC đã tới client và đang áp dụng (chậm 3s)
+
+        // Gửi COMMAND ALERT trong lúc config đang áp dụng: nếu luồng đọc bị chặn
+        // thì ACK lệnh không thể về Server trong 1.5s (đây là lỗi gây chặn website
+        // "lúc được lúc không" + STOP điều khiển bị trễ).
+        String commandId = serverEngine.getRuleEvaluationEngine().sendAlert(clientId, "test");
+        assertTrue(commandId != null, "phải gửi được ALERT khi client online");
+        awaitCondition("ALERT ACK trong lúc CONFIG_SYNC đang áp dụng", 1_500, () -> {
+            var session = serverEngine.getSessionManager().get(clientId);
+            return session != null && session.getLastCommandStatus() != null;
+        });
     }
 
     @Test

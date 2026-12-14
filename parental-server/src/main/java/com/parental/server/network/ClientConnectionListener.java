@@ -41,6 +41,16 @@ public interface ClientConnectionListener {
     }
 
     /**
+     * Client vừa ACK kết quả THẬT của lệnh COMMAND (PROTOCOL.md Mục 3.5,
+     * bổ sung 12/2026): {@code status} như {@code KILLED}/{@code ACCESS_DENIED}/
+     * {@code STILL_RUNNING} để Dashboard không báo "đã kill" chỉ vì đã gửi
+     * lệnh. Chạy trên handler thread — phải nhanh, không block.
+     */
+    default void onCommandAck(ClientSession session, String commandId,
+            String status, String message) {
+    }
+
+    /**
      * Client vừa ACK phiên điều khiển chuột/bàn phím (PROTOCOL.md Mục 3.11)
      * — ACCEPTED/DECLINED/EXPIRED/STOPPED/REJECTED/UNAVAILABLE. Viewer dùng
      * để chỉ bật chuyển input khi thực sự được chấp thuận.

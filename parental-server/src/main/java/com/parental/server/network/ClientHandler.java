@@ -241,10 +241,24 @@ public class ClientHandler implements Runnable {
                     if (message.getPayload() instanceof Map<?, ?> payload
                             && payload.get("commandId") != null) {
                         String commandId = String.valueOf(payload.get("commandId"));
-                        log.info("[{}] COMMAND ACK received (commandId={})",
-                                session.getClientId(), commandId);
+                        // Kết quả THẬT (bổ sung 12/2026): chỉ có khi client mới
+                        // gửi commandStatus; client cũ không có → giữ hành vi cũ.
+                        String commandStatus = payload.get("commandStatus") == null
+                                ? null : String.valueOf(payload.get("commandStatus"));
+                        String commandMessage = payload.get("commandMessage") == null
+                                ? null : String.valueOf(payload.get("commandMessage"));
+                        if (commandStatus != null && !commandStatus.isBlank()) {
+                            session.setLastCommandAck(commandStatus, commandMessage);
+                        }
+                        log.info("[{}] COMMAND ACK received (commandId={}, status={}, message={})",
+                                session.getClientId(), commandId, commandStatus, commandMessage);
                         if (commandLogDao != null) {
                             commandLogDao.markAcked(commandId);
+                        }
+                        if (commandStatus != null && !commandStatus.isBlank()
+                                && sessionManager != null) {
+                            sessionManager.fireCommandAck(session, commandId,
+                                    commandStatus, commandMessage);
                         }
                     }
                     // ACK CONFIG_SYNC (bổ sung 08/11): chỉ ghi nhận khi client

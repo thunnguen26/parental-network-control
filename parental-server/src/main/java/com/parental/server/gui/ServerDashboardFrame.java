@@ -1156,6 +1156,23 @@ public class ServerDashboardFrame extends JFrame {
             }
 
             @Override
+            public void onCommandAck(ClientSession session, String commandId,
+                    String status, String message) {
+                SwingUtilities.invokeLater(() -> {
+                    String detail = message == null || message.isBlank() ? "" : " — " + message;
+                    if ("KILLED".equals(status) || "NOT_RUNNING".equals(status)
+                            || "OK".equals(status)) {
+                        appendEventLog("[OK] Client '" + session.getClientId()
+                                + "' xác nhận lệnh " + commandId + " kết quả " + status + detail);
+                    } else {
+                        appendEventLog("[!] Client '" + session.getClientId()
+                                + "' báo lệnh " + commandId + " CHƯA áp dụng được ("
+                                + status + ")" + detail);
+                    }
+                });
+            }
+
+            @Override
             public void onConfigAck(ClientSession session, long revision,
                     String status, String message) {
                 SwingUtilities.invokeLater(() -> {
@@ -2055,8 +2072,10 @@ public class ServerDashboardFrame extends JFrame {
                 ? ruleEngine.blockProcess(clientId, processName)
                 : null;
         if (commandId != null) {
+            // Chỉ nói "đã gửi": chưa có kết quả taskkill của OS. Kết quả thật
+            // được client ACK kèm commandStatus và hiện trong Event Log.
             appendEventLog("Đã gửi lệnh chặn tiến trình '" + processName + "' cho '"
-                    + deviceDisplay + "' (client sẽ kill ngay và chặn vĩnh viễn)");
+                    + deviceDisplay + "' — chờ Client xác nhận kết quả kill thật");
         } else {
             appendEventLog("[!] Không gửi được lệnh chặn tiến trình '" + processName
                     + "' cho '" + deviceDisplay + "' (client offline)"

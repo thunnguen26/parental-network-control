@@ -99,17 +99,45 @@ public class ProcessBlockerManager {
 
     /** Kết quả kill tức thì — tách khỏi persist để không ACK giả khi app elevated. */
     public enum KillResult {
-        KILLED, NOT_RUNNING, ACCESS_DENIED, ERROR, SKIPPED
+        /** Đã kill VÀ xác minh tiến trình không còn chạy. */
+        KILLED,
+        /** Tiến trình vốn không chạy (taskkill exit 128). */
+        NOT_RUNNING,
+        /** Windows từ chối quyền (taskkill exit 1/5) — app chạy quyền cao hơn Client. */
+        ACCESS_DENIED,
+        /** taskkill exit 0 nhưng tasklist vẫn thấy tiến trình — OS chưa áp dụng. */
+        STILL_RUNNING,
+        ERROR,
+        SKIPPED
+    }
+
+    /** Mô tả ngắn kết quả kill để Server hiển thị (ACK commandMessage). */
+    public static String describe(KillResult result) {
+        if (result == null) {
+            return "không xác định";
+        }
+        return switch (result) {
+            case KILLED -> "đã kết thúc và xác minh tiến trình không còn chạy";
+            case NOT_RUNNING -> "tiến trình chưa chạy — danh sách chặn đã lưu";
+            case ACCESS_DENIED -> "taskkill bị từ chối quyền — ứng dụng chạy quyền cao hơn Client";
+            case STILL_RUNNING -> "taskkill báo thành công nhưng tiến trình vẫn còn chạy";
+            case ERROR -> "lỗi gọi taskkill (timeout/không chạy được)";
+            case SKIPPED -> "bỏ qua (không phải Windows)";
+        };
     }
 
     /**
      * @param persisted policy đã ghi bền vững (watchdog sẽ tiếp tục kill)
-     * @param killResult kết quả taskkill NGAY (ACCESS_DENIED = app vẫn đang chạy)
+     * @param killResult kết quả taskkill NGAY (ACCESS_DENIED/STILL_RUNNING = app vẫn đang chạy)
      */
     public record BlockResult(boolean persisted, KillResult killResult) {
-        /** Chỉ coi là thành công khi policy persist VÀ không bị từ chối quyền. */
+        /**
+         * Chỉ coi là thành công khi policy persist VÀ OS thật sự không còn chạy
+         * app (không bị từ chối quyền, không còn tiến trình sót).
+         */
         public boolean accepted() {
             return persisted && killResult != KillResult.ACCESS_DENIED
+                    && killResult != KillResult.STILL_RUNNING
                     && killResult != KillResult.ERROR;
         }
     }
@@ -134,10 +162,10 @@ public class ProcessBlockerManager {
         } else {
             log.info("Process '{}' already blocked — idempotent, re-killing instances", normalized);
         }
-        KillResult killResult = killProcessWithResult(normalized);
-        if (killResult == KillResult.ACCESS_DENIED) {
-            log.warn("Process '{}' persisted but taskkill was ACCESS DENIED — app có thể đang chạy "
-                    + "elevated; KHÔNG ACK thành công", normalized);
+        KillResult killResult = killAndVerify(normalized);
+        if (killResult == KillResult.ACCESS_DENIED || killResult == KillResult.STILL_RUNNING) {
+            log.warn("Process '{}' persisted but taskkill did not stop it ({}) — app có thể đang "
+                    + "chạy elevated; KHÔNG ACK thành công", normalized, killResult);
         }
         return new BlockResult(true, killResult);
     }
@@ -174,11 +202,17 @@ public class ProcessBlockerManager {
         return replaceBlockedProcessesDetailed(processNames).persisted();
     }
 
-    /** @param anyAccessDenied có app đang chạy elevated nên taskkill bị từ chối */
-    public record ReplaceResult(boolean persisted, boolean anyAccessDenied) {
-        /** Policy đã lưu nhưng app elevated vẫn chạy → không coi là áp dụng đủ. */
+    /** @param anyProcessStillRunning có app bị từ chối quyền hoặc vẫn còn chạy sau taskkill */
+    public record ReplaceResult(boolean persisted, boolean anyProcessStillRunning) {
+
+        /** Policy đã lưu nhưng app elevated/vẫn chạy → không coi là áp dụng đủ. */
         public boolean applied() {
-            return persisted && !anyAccessDenied;
+            return persisted && !anyProcessStillRunning;
+        }
+
+        /** Accessor tương thích cho mã/test cũ. */
+        public boolean anyAccessDenied() {
+            return anyProcessStillRunning;
         }
     }
 
@@ -201,13 +235,16 @@ public class ProcessBlockerManager {
         }
         log.info("Blocked processes REPLACED from server config ({} -> {} apps)",
                 previous.size(), normalized.size());
-        // Kill ngay các app vẫn/vừa nằm trong danh sách — đồng bộ trạng thái
-        boolean denied = false;
+        // Kill ngay các app vẫn/vừa nằm trong danh sách — đồng bộ trạng thái.
+        // Exit 1/5 (Access Denied) và trường hợp taskkill "thành công" nhưng
+        // tasklist vẫn thấy tiến trình đều phải báo là CHƯA áp dụng đủ.
+        boolean stillRunning = false;
         for (String name : normalized) {
-            killProcessNow(name);
-            denied |= lastKillResult.get() == KillResult.ACCESS_DENIED;
+            KillResult result = killAndVerify(name);
+            stillRunning |= result == KillResult.ACCESS_DENIED
+                    || result == KillResult.STILL_RUNNING;
         }
-        return new ReplaceResult(true, denied);
+        return new ReplaceResult(true, stillRunning);
     }
 
     /**
@@ -316,8 +353,102 @@ public class ProcessBlockerManager {
         return result != null ? result : KillResult.SKIPPED;
     }
 
+    /**
+     * Kill + XÁC MINH bằng tasklist: taskkill exit 0 không đủ để khẳng định
+     * ứng dụng đã tắt (app có thể tự khởi động lại hoặc nhiều instance). Chỉ
+     * trả {@link KillResult#KILLED} khi tiến trình thật sự không còn chạy.
+     * Watchdog dùng {@link #killProcessNow} (không xác minh) để tránh nhân đôi
+     * số lệnh hệ thống mỗi 2 giây.
+     */
+    KillResult killAndVerify(String normalizedProcessName) {
+        KillResult result = killProcessWithResult(normalizedProcessName);
+        if (result != KillResult.KILLED) {
+            return result;
+        }
+        Boolean running = isProcessRunning(normalizedProcessName);
+        if (running == null) {
+            log.warn("Cannot verify that '{}' stopped (tasklist unavailable) — báo KILLED theo "
+                    + "taskkill exit 0", normalizedProcessName);
+            return KillResult.KILLED;
+        }
+        return running ? KillResult.STILL_RUNNING : KillResult.KILLED;
+    }
+
+    /**
+     * Kiểm tra tiến trình còn chạy bằng {@code tasklist} (không cần quyền
+     * Administrator). Package-private để test override — không chạy lệnh thật.
+     *
+     * @return {@code true} nếu còn chạy, {@code false} nếu đã tắt, {@code null}
+     *         nếu không chạy được tasklist (không kết luận được)
+     */
+    Boolean isProcessRunning(String normalizedProcessName) {
+        if (!windowsOs) {
+            return null;
+        }
+        Process process = null;
+        try {
+            process = new ProcessBuilder("tasklist", "/FI", "IMAGENAME eq " + normalizedProcessName,
+                    "/NH", "/FO", "CSV")
+                    .redirectErrorStream(true)
+                    .start();
+            if (!process.waitFor(TASKKILL_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                log.warn("tasklist timed out for {}", normalizedProcessName);
+                return null;
+            }
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8)
+                    .toLowerCase(Locale.ROOT);
+            // tasklist in "INFO: No tasks..." khi không có; CSV có "name.exe".
+            // So khớp tên chính xác để "chrome.exe" không khớp "chromedriver.exe".
+            return output.contains("\"" + normalizedProcessName.toLowerCase(Locale.ROOT) + "\"");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (process != null) {
+                process.destroyForcibly();
+            }
+            return null;
+        } catch (IOException | RuntimeException e) {
+            log.warn("tasklist failed for {}: {}", normalizedProcessName, e.getMessage());
+            return null;
+        }
+    }
+
     /** Chạy {@code taskkill /F /IM <name>} với đầy đủ phòng thủ (5s timeout). */
     private KillResult executeTaskkill(String processName) {
+        // Tên file Windows tối đa 260 ký tự — taskkill IM không nhận quá dài
+        if (processName == null || processName.isBlank() || processName.length() > 260) {
+            log.warn("Invalid process name for taskkill: {}", processName);
+            return KillResult.ERROR;
+        }
+        Integer exitCode = runTaskkill(processName);
+        if (exitCode == null) {
+            return KillResult.ERROR;
+        }
+        if (exitCode == 0) {
+            log.info("taskkill reported success for {} (sẽ xác minh bằng tasklist)", processName);
+            return KillResult.KILLED;
+        }
+        if (exitCode == 128) {
+            return KillResult.NOT_RUNNING;
+        }
+        // Windows taskkill trả 1 khi "Access is denied" (thử nghiệm trên
+        // Windows 8/10/11); một số bản trả 5 (ERROR_ACCESS_DENIED). Trước
+        // đây chỉ map 5 nên Access Denied bị coi là ERROR và CONFIG_SYNC
+        // báo APPLIED trong khi app elevated vẫn chạy.
+        if (exitCode == 1 || exitCode == 5) {
+            log.warn("taskkill ACCESS DENIED (exit {}) for {} — app elevated/chạy quyền cao hơn "
+                    + "Client", exitCode, processName);
+            return KillResult.ACCESS_DENIED;
+        }
+        log.debug("taskkill exit {} for {} (không xác định)", exitCode, processName);
+        return KillResult.ERROR;
+    }
+
+    /**
+     * Chạy taskkill và trả exit code ({@code null} = timeout/không spawn được).
+     * Package-private seam cho test — không chạy lệnh hệ thống thật.
+     */
+    Integer runTaskkill(String processName) {
         Process process = null;
         try {
             process = new ProcessBuilder("taskkill", "/F", "/IM", processName)
@@ -326,34 +457,18 @@ public class ProcessBlockerManager {
             if (!process.waitFor(TASKKILL_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
                 log.warn("taskkill timed out for {}", processName);
-                return KillResult.ERROR;
+                return null;
             }
-            // taskkill exit 0 = đã kill; exit 128 = không tìm thấy process (bình
-            // thường — app chưa chạy); exit 5 = Access Denied (app elevated).
-            int exitCode = process.exitValue();
-            if (exitCode == 0) {
-                log.info("Blocked process killed: {}", processName);
-                return KillResult.KILLED;
-            }
-            if (exitCode == 128) {
-                return KillResult.NOT_RUNNING;
-            }
-            if (exitCode == 5) {
-                log.warn("taskkill ACCESS DENIED for {} — app elevated/chạy quyền cao hơn Client",
-                        processName);
-                return KillResult.ACCESS_DENIED;
-            }
-            log.debug("taskkill exit {} for {} (không xác định)", exitCode, processName);
-            return KillResult.ERROR;
+            return process.exitValue();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             if (process != null) {
                 process.destroyForcibly();
             }
-            return KillResult.ERROR;
+            return null;
         } catch (IOException | RuntimeException e) {
             log.warn("taskkill failed for {}: {}", processName, e.getMessage());
-            return KillResult.ERROR;
+            return null;
         }
     }
 

@@ -24,6 +24,7 @@ final class ScreenImagePanel extends JPanel {
         setOpaque(true);
     }
 
+
     void setImage(BufferedImage image) {
         this.image = image;
         this.placeholder = null;
@@ -34,6 +35,17 @@ final class ScreenImagePanel extends JPanel {
         this.image = null;
         this.placeholder = placeholder;
         repaint();
+    }
+
+    /**
+     * Chuẩn bị panel nhận phím cho phiên điều khiển từ xa. Nếu để Swing xử lý
+     * phím chuyển focus, TAB/Shift+TAB bị KeyboardFocusManager tiêu thụ trước
+     * {@code KeyListener}: focus nhảy sang nút khác và Client không nhận được
+     * phím đó. Tắt traversal ở panel là đủ; không đổi phím của component khác.
+     */
+    void enableRemoteKeyCapture() {
+        setFocusable(true);
+        setFocusTraversalKeysEnabled(false);
     }
 
     /**

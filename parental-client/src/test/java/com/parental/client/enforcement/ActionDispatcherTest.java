@@ -445,6 +445,43 @@ class ActionDispatcherTest {
     }
 
     @Test
+    @DisplayName("BLOCK_PROCESS: kết quả kill thật đi kèm ACK; app elevated thì KHÔNG ACK")
+    void blockProcessReportsRealKillResult() {
+        ProcessBlockerManager killer = new ProcessBlockerManager(
+                tempDir.resolve("action-block.json"), false) {
+            @Override
+            public BlockResult blockProcessDetailed(String processName) {
+                return new BlockResult(true, KillResult.KILLED);
+            }
+        };
+        ActionDispatcher dispatcher = new ActionDispatcher(
+                new MockNetworkEnforcer(), new MockAlertNotifier(), null, killer);
+
+        ActionDispatcher.DispatchResult applied = dispatcher.dispatchWithResult(
+                new CommandPayload("cmd-block-1", ActionType.BLOCK_PROCESS, "somegame.exe"));
+
+        assertEquals("cmd-block-1", applied.commandId());
+        assertEquals("KILLED", applied.status(), "ACK phải nói kết quả thật, không chỉ commandId");
+        assertTrue(applied.message().contains("kết thúc"));
+
+        ProcessBlockerManager denied = new ProcessBlockerManager(
+                tempDir.resolve("action-denied.json"), false) {
+            @Override
+            public BlockResult blockProcessDetailed(String processName) {
+                return new BlockResult(true, KillResult.ACCESS_DENIED);
+            }
+        };
+        ActionDispatcher deniedDispatcher = new ActionDispatcher(
+                new MockNetworkEnforcer(), new MockAlertNotifier(), null, denied);
+
+        ActionDispatcher.DispatchResult rejected = deniedDispatcher.dispatchWithResult(
+                new CommandPayload("cmd-block-2", ActionType.BLOCK_PROCESS, "elevated.exe"));
+
+        assertNull(rejected.commandId(),
+                "App elevated vẫn chạy → không được ACK thành công");
+    }
+
+    @Test
     @DisplayName("SystemTrayAlertNotifier headless: log fallback (trả false), không ném exception")
     void headlessNotifierFallsBackToLog() {
         SystemTrayAlertNotifier notifier = new SystemTrayAlertNotifier(true);

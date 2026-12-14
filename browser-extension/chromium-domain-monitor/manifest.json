@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Parental Control - Chromium Domain Monitor",
+  "version": "1.1.0",
+  "description": "Shares only the active tab's domain with the local Parental Control Client.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA63jaVEfJTS4rJySc4RH/SWP4QNjcijEkr0Q88zGKCXyeD1SkOBVhGAiLl+Cq/ZRc6mbEUyXn0gzPIQ0kzUlFBB9DqKVYhmVnbGEs02GYcfbpDORqymlpsr4mfLF8NZkj+Eu5430iO1YDfTAemhGMefvcty8/3+WSCshYqMu55c8N650acxNek7B8MEh2NQ4Tp0wI2zh81+p4urSuB1RNv9+yScujrTEVsxYZUEwNeoKFxgf5bekulPvx/u4C8KFTPdA9YaMKfxvf7yioJzCdw4fZs7XPNyoGQ0t/diBK8mydqSHFsNiQcZppqzdgjVK/btDStBhwTgjLpwsZuAjKGQIDAQAB",
+  "minimum_chrome_version": "88",
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_title": "Parental Control domain monitor",
+    "default_popup": "popup.html"
+  }
+}

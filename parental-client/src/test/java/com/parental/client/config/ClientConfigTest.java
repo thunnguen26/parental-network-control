@@ -127,6 +127,13 @@ class ClientConfigTest {
     }
 
     @Test
+    @DisplayName("activityIntervalMs mặc định 5000 và builder ghi đè được")
+    void activityIntervalDefaultAndOverride() {
+        assertEquals(5_000, ClientConfig.defaults().getActivityIntervalMs());
+        assertEquals(2_000, ClientConfig.builder().activityIntervalMs(2_000).build().getActivityIntervalMs());
+    }
+
+    @Test
     @DisplayName("metricsIntervalMs <= 0 bị từ chối")
     void nonPositiveMetricsIntervalRejected() {
         assertThrows(IllegalArgumentException.class, () -> ClientConfig.builder().metricsIntervalMs(0).build());

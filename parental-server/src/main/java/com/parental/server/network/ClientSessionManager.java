@@ -90,6 +90,18 @@ public class ClientSessionManager {
         }
     }
 
+    /** Fire callback ACK COMMAND kèm kết quả thật (Dashboard hiển thị). */
+    public void fireCommandAck(ClientSession session, String commandId,
+            String status, String message) {
+        for (ClientConnectionListener listener : listeners) {
+            try {
+                listener.onCommandAck(session, commandId, status, message);
+            } catch (RuntimeException e) {
+                log.error("ConnectionListener.onCommandAck threw: {}", e.getMessage());
+            }
+        }
+    }
+
     /** Fire callback INPUT_ACK (Mục 3.11) cho mọi listener (viewer cập nhật consent). */
     public void fireRemoteInputAck(ClientSession session,
             com.parental.common.protocol.payload.RemoteInputAckPayload ack) {

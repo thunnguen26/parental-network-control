@@ -90,12 +90,20 @@ public class HostsFileManager {
     private final BrowserBypassEnforcer bypassEnforcer;
 
     /**
-     * Kết quả áp dụng thật (không phải "đã gửi"): {@code applied} = không có
-     * lỗi chính; {@code changed} = hosts có thay đổi; {@code bypassFullyLocked}
-     * = DoH + QUIC (+ URLBlocklist nếu có domain) đều thành công.
+     * Kết quả áp dụng thật (không phải "đã gửi"): {@code applied} = hosts ghi
+     * được VÀ đọc lại xác minh; {@code changed} = hosts có thay đổi;
+     * {@code bypassFullyLocked} = DoH + QUIC (+ URLBlocklist nếu có domain) đều
+     * thành công; {@code dnsRefreshed} = flush DNS cache thành công — thiếu bước
+     * này thì tên miền đã cache có thể vẫn truy cập được, nên KHÔNG báo APPLIED.
      */
     public record ApplyResult(boolean applied, boolean changed,
-                              boolean bypassFullyLocked, String message) {
+                              boolean bypassFullyLocked, boolean dnsRefreshed, String message) {
+
+        /** Tương thích constructor cũ (dns mặc định coi như đã flush). */
+        public ApplyResult(boolean applied, boolean changed,
+                           boolean bypassFullyLocked, String message) {
+            this(applied, changed, bypassFullyLocked, true, message);
+        }
     }
 
     /** Suy đường dẫn hosts theo OS hiện hành (Windows qua env SystemRoot). */
@@ -219,21 +227,30 @@ public class HostsFileManager {
 
             atomicWrite(updated);
             log.info("Hosts file updated: {} domain(s) blocked via {}", sanitized.size(), hostsFilePath);
-            // Windows: flush DNS cache — thay đổi hosts có hiệu lực ngay trong
-            // trình duyệt không cần restart (defensive: lỗi chỉ log, không fail).
-            flushDnsCache();
-            String message = "hosts=applied (" + sanitized.size() + " domains); " + bypassMessage;
-            return new ApplyResult(true, true, bypassOk, message);
+            // Đọc lại hosts để xác minh OS thật sự nhận nội dung mới (AV/redirect
+            // hoặc ghi không trọn có thể khiến file không như ta vừa ghi).
+            boolean verified = verifyWrittenBlock(sanitized);
+            // Windows: flush DNS cache — hosts chỉ có hiệu lực NGAY khi cache cũ
+            // bị xóa (trình duyệt còn giữ IP đã resolve tới hết TTL).
+            boolean dnsFlushed = flushDnsCache();
+            String message = "hosts=" + (verified ? "applied" : "ghi xong nhưng XÁC MINH THẤT BẠI")
+                    + " (" + sanitized.size() + " domains)"
+                    + (dnsFlushed ? "; DNS=flushed" : "; DNS=FLUSH FAILED (cache có thể còn)")
+                    + "; " + bypassMessage;
+            if (!verified) {
+                log.warn("Hosts read-back verification failed ({})", hostsFilePath);
+            }
+            return new ApplyResult(verified, true, bypassOk, dnsFlushed, message);
         } catch (AccessDeniedException e) {
             log.warn("Lacking Administrator/root privileges to modify hosts file. "
                     + "Domain blocking is bypassed. ({})", e.getMessage());
             rollbackBypassIfNoOldBlock(hadBlock);
-            return new ApplyResult(false, false, bypassOk,
+            return new ApplyResult(false, false, bypassOk, false,
                     "hosts: thiếu quyền Administrator/root (" + e.getMessage() + "); " + bypassMessage);
         } catch (IOException | RuntimeException e) {
             log.warn("Failed to update hosts file ({}): {}", hostsFilePath, e.getMessage());
             rollbackBypassIfNoOldBlock(hadBlock);
-            return new ApplyResult(false, false, bypassOk,
+            return new ApplyResult(false, false, bypassOk, false,
                     "hosts: ghi thất bại (" + e.getMessage() + "); " + bypassMessage);
         }
     }
@@ -282,7 +299,12 @@ public class HostsFileManager {
             atomicWrite(stripMarkerBlock(original).stripTrailing() + System.lineSeparator());
             log.info("Parental block removed from hosts file ({})", hostsFilePath);
             unlockBypassIfNeeded();
-            return new ApplyResult(true, true, true, "hosts: cleared");
+            // Flush DNS để domain vừa mở chặn được resolve lại ngay (không bắt
+            // người dùng chờ TTL của bản ghi đen trong cache).
+            boolean dnsFlushed = flushDnsCache();
+            return new ApplyResult(true, true, true, dnsFlushed,
+                    dnsFlushed ? "hosts: cleared; DNS=flushed"
+                            : "hosts: cleared; DNS=FLUSH FAILED (cache có thể còn)");
         } catch (AccessDeniedException e) {
             log.warn("Lacking Administrator/root privileges to modify hosts file. "
                     + "Domain blocking is bypassed. ({})", e.getMessage());
@@ -291,6 +313,28 @@ public class HostsFileManager {
         } catch (IOException | RuntimeException e) {
             log.warn("Failed to clear hosts block ({}): {}", hostsFilePath, e.getMessage());
             return new ApplyResult(false, false, false, "hosts: xóa block thất bại (" + e.getMessage() + ")");
+        }
+    }
+
+    /**
+     * Đọc lại file hosts sau khi ghi: phải có marker và domain đầu tiên đã
+     * chuẩn hóa. Không đọc lại được → coi như không xác minh được.
+     */
+    private boolean verifyWrittenBlock(List<String> domains) {
+        if (domains == null || domains.isEmpty()) {
+            return true;
+        }
+        try {
+            String content = readHostsSafely();
+            if (!content.contains(MARKER_START)) {
+                return false;
+            }
+            String first = domains.get(0);
+            return content.contains(BLOCK_IP + "  " + first);
+        } catch (IOException | RuntimeException e) {
+            log.warn("Cannot verify hosts file after write ({}): {}",
+                    hostsFilePath, e.getMessage());
+            return false;
         }
     }
 

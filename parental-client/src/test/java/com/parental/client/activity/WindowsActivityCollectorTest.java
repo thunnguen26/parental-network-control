@@ -192,6 +192,65 @@ class WindowsActivityCollectorTest {
     }
 
     @Test
+    @DisplayName("Chromium: extension domain thay thế URL UIA và giữ nguyên metadata activity")
+    void chromiumExtensionDomainIsAuthoritative() {
+        ActivityReportPayload collected = collector.parseOutput(
+                "msedge|YouTube - Microsoft Edge|https://www.youtube.com/watch?v=private");
+
+        ActivityReportPayload merged = WindowsActivityCollector.applyBrowserDomain(
+                collected, processName -> "youtube.com");
+
+        assertEquals("youtube.com", merged.activeUrlOrDomain());
+        assertEquals(collected.activeWindowTitle(), merged.activeWindowTitle());
+        assertEquals(collected.activeProcessName(), merged.activeProcessName());
+        assertEquals(collected.topProcesses(), merged.topProcesses());
+        assertEquals(collected.timestamp(), merged.timestamp());
+    }
+
+    @Test
+    @DisplayName("Chromium không gửi full URL nếu extension tắt hoặc chưa kết nối")
+    void chromiumFullUrlIsNotSentWithoutExtension() {
+        ActivityReportPayload collected = collector.parseOutput(
+                "chrome|YouTube - Google Chrome|https://www.youtube.com/watch?v=private");
+
+        ActivityReportPayload merged = WindowsActivityCollector.applyBrowserDomain(
+                collected, processName -> "");
+
+        assertEquals("", merged.activeUrlOrDomain());
+    }
+
+    @Test
+    @DisplayName("Mỗi Chromium process lấy domain theo đúng browser profile")
+    void eachChromiumProcessUsesItsOwnExtensionProfile() {
+        java.util.Map<String, String> processToDomain = java.util.Map.of(
+                "browser", "coccoc.example",
+                "chrome", "chrome.example",
+                "msedge", "edge.example",
+                "brave", "brave.example",
+                "opera", "opera.example",
+                "vivaldi", "vivaldi.example");
+
+        processToDomain.forEach((processName, domain) -> {
+            ActivityReportPayload collected = collector.parseOutput(processName + "|Browser window");
+            ActivityReportPayload merged = WindowsActivityCollector.applyBrowserDomain(
+                    collected, activeProcessName -> domain);
+
+            assertEquals(domain, merged.activeUrlOrDomain(), processName);
+        });
+    }
+
+    @Test
+    @DisplayName("Domain của extension không bị gắn vào ứng dụng không phải browser")
+    void chromiumDomainDoesNotOverwriteOtherApps() {
+        ActivityReportPayload collected = collector.parseOutput("someapp|An application window");
+
+        ActivityReportPayload merged = WindowsActivityCollector.applyBrowserDomain(
+                collected, processName -> "browser-domain.example");
+
+        assertEquals(collected, merged);
+    }
+
+    @Test
     @DisplayName("isBrowserProcess: chrome/msedge/browser(Cốc Cốc)/firefox/brave/opera/vivaldi/arc")
     void browserProcessDetection() {
         assertTrue(WindowsActivityCollector.isBrowserProcess("chrome"));

@@ -232,6 +232,29 @@ public class ClientSession {
         return lastConfigAckTimestampMs;
     }
 
+    /** ACK COMMAND gần nhất kèm kết quả thật (bổ sung 12/2026). */
+    private volatile String lastCommandStatus;
+    private volatile String lastCommandMessage;
+    private volatile long lastCommandAckTimestampMs;
+
+    public void setLastCommandAck(String status, String message) {
+        this.lastCommandStatus = status;
+        this.lastCommandMessage = message;
+        this.lastCommandAckTimestampMs = System.currentTimeMillis();
+    }
+
+    public String getLastCommandStatus() {
+        return lastCommandStatus;
+    }
+
+    public String getLastCommandMessage() {
+        return lastCommandMessage;
+    }
+
+    public long getLastCommandAckTimestampMs() {
+        return lastCommandAckTimestampMs;
+    }
+
     /** ACK gần nhất cho phiên điều khiển chuột/bàn phím (Mục 3.11). */
     private volatile com.parental.common.protocol.payload.RemoteInputAckPayload lastRemoteInputAck;
 

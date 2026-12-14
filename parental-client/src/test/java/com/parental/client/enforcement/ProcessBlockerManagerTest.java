@@ -188,6 +188,99 @@ class ProcessBlockerManagerTest {
                 "Danh sách vẫn persist trên Linux/macOS (no-op taskkill)");
     }
 
+    /** Fake taskkill/tasklist: điều khiển exit code và trạng thái tiến trình. */
+    private static final class FakeOsBlocker extends ProcessBlockerManager {
+        Integer exitCode = 0;
+        Boolean runningAfterKill = Boolean.FALSE;
+
+        FakeOsBlocker(Path file) {
+            super(file, true);
+        }
+
+        @Override
+        Integer runTaskkill(String processName) {
+            return exitCode;
+        }
+
+        @Override
+        Boolean isProcessRunning(String normalizedProcessName) {
+            return runningAfterKill;
+        }
+    }
+
+    @Test
+    @DisplayName("taskkill exit 1 (Access is denied) → ACCESS_DENIED, KHÔNG báo đã kill")
+    void accessDeniedExitCodeOneIsReported() {
+        FakeOsBlocker blocker = new FakeOsBlocker(tempDir.resolve("denied-1.json"));
+        blocker.exitCode = 1;
+        blocker.runningAfterKill = Boolean.TRUE;
+
+        ProcessBlockerManager.BlockResult result = blocker.blockProcessDetailed("elevatedgame");
+
+        assertTrue(result.persisted(), "Policy vẫn được lưu cho watchdog");
+        assertEquals(ProcessBlockerManager.KillResult.ACCESS_DENIED, result.killResult(),
+                "Windows trả mã 1 cho Access Denied — không được coi là lỗi mơ hồ");
+        assertFalse(result.accepted(), "App vẫn chạy → không ACK thành công");
+    }
+
+    @Test
+    @DisplayName("taskkill exit 0 nhưng tasklist vẫn thấy app → STILL_RUNNING, không báo KILLED")
+    void killReportedButProcessStillRunningIsRejected() {
+        FakeOsBlocker blocker = new FakeOsBlocker(tempDir.resolve("still.json"));
+        blocker.exitCode = 0;
+        blocker.runningAfterKill = Boolean.TRUE;
+
+        ProcessBlockerManager.BlockResult result = blocker.blockProcessDetailed("runner");
+
+        assertEquals(ProcessBlockerManager.KillResult.STILL_RUNNING, result.killResult());
+        assertFalse(result.accepted(), "OS chưa thật sự tắt app → không ACK thành công");
+        assertTrue(blocker.getBlockedProcesses().contains("runner.exe"));
+    }
+
+    @Test
+    @DisplayName("taskkill exit 0 + tasklist xác nhận đã tắt → KILLED và được ACK")
+    void verifiedKillIsAccepted() {
+        FakeOsBlocker blocker = new FakeOsBlocker(tempDir.resolve("verified.json"));
+        blocker.exitCode = 0;
+        blocker.runningAfterKill = Boolean.FALSE;
+
+        ProcessBlockerManager.BlockResult result = blocker.blockProcessDetailed("somegame");
+
+        assertEquals(ProcessBlockerManager.KillResult.KILLED, result.killResult());
+        assertTrue(result.accepted());
+    }
+
+    @Test
+    @DisplayName("REPLACE-ALL báo applied=false khi app vẫn chạy; true khi đã tắt thật")
+    void replaceAllReportsStillRunningProcess() {
+        FakeOsBlocker blocker = new FakeOsBlocker(tempDir.resolve("replace.json"));
+        blocker.exitCode = 0;
+        blocker.runningAfterKill = Boolean.TRUE;
+
+        ProcessBlockerManager.ReplaceResult stuck =
+                blocker.replaceBlockedProcessesDetailed(List.of("runner"));
+        assertTrue(stuck.persisted());
+        assertFalse(stuck.applied(), "Tiến trình vẫn chạy → không được coi là đã áp dụng");
+        assertTrue(stuck.anyProcessStillRunning());
+
+        blocker.runningAfterKill = Boolean.FALSE;
+        ProcessBlockerManager.ReplaceResult ok =
+                blocker.replaceBlockedProcessesDetailed(List.of("runner"));
+        assertTrue(ok.applied());
+    }
+
+    @Test
+    @DisplayName("taskkill timeout/không spawn được (exit=null) → ERROR, không ACK")
+    void taskkillFailureIsError() {
+        FakeOsBlocker blocker = new FakeOsBlocker(tempDir.resolve("timeout.json"));
+        blocker.exitCode = null;
+
+        ProcessBlockerManager.BlockResult result = blocker.blockProcessDetailed("hungapp");
+
+        assertEquals(ProcessBlockerManager.KillResult.ERROR, result.killResult());
+        assertFalse(result.accepted());
+    }
+
     @Test
     @DisplayName("Hằng số theo spec Mở rộng 12: watchdog 2s, taskkill timeout 5s")
     void constantsMatchSpec() {

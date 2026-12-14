@@ -168,6 +168,13 @@ public class TcpClientEngine implements AutoCloseable {
     private volatile ScheduledExecutorService activityScheduler;
     /** Gửi INPUT_ACK ngoài EDT (consent/stop callback có thể chạy trên EDT). */
     private volatile ExecutorService remoteInputAckExecutor;
+    /**
+     * Áp CONFIG_SYNC trên luồng riêng (một luồng, giữ đúng thứ tự). Hosts +
+     * reg + netsh + ipconfig có thể mất vài chục giây; nếu chạy trên luồng đọc
+     * socket, ACK/heartbeat/INPUT_EVENT/STOP bị kẹt và watchdog phía client có
+     * thể coi server "im lặng" rồi ngắt kết nối giữa lúc đang áp chính sách.
+     */
+    private volatile ExecutorService configApplyExecutor;
     private volatile Thread connectorThread;
     private volatile Thread readerThread;
     /** JVM shutdown hook — đăng ký khi start(), hủy khi stop() để không rò rỉ. */
@@ -383,6 +390,7 @@ public class TcpClientEngine implements AutoCloseable {
         // Mục 3.11: dừng phiên điều khiển (nếu có) và nhả mọi phím/nút đang giữ.
         remoteInputController.stopForConnectionLoss();
         shutdownRemoteInputAckExecutor();
+        shutdownConfigApplyExecutor();
         // Đóng socket ĐẦU TIÊN để đánh thức readLine() đang block trên Windows.
         closeConnectionQuietly();
         // Task 3.3: luôn khôi phục mạng khi client tắt (xóa firewall rule) —
@@ -1025,7 +1033,7 @@ public class TcpClientEngine implements AutoCloseable {
                 log.debug("ACK received (clientId={})", config.getClientId());
             }
             case COMMAND -> handleCommand(message);
-            case CONFIG_SYNC -> handleConfigSync(message);
+            case CONFIG_SYNC -> submitConfigSync(message);
             case UNPAIR -> handleUnpair(message);
             case STREAM_CONTROL -> handleStreamControl(message);
             case STREAM_FRAME -> handleStreamFrame(message);
@@ -1264,18 +1272,20 @@ public class TcpClientEngine implements AutoCloseable {
         log.info("COMMAND received: id={}, action={}, reason={}",
                 command.commandId(), command.action(), command.reason());
 
-        String ackedCommandId = null;
+        ActionDispatcher.DispatchResult result = null;
         if (actionDispatcher != null) {
             try {
-                ackedCommandId = actionDispatcher.dispatch(command);
+                result = actionDispatcher.dispatchWithResult(command);
             } catch (RuntimeException e) {
                 log.error("ActionDispatcher threw for command {}: {}", command.commandId(), e.getMessage());
             }
         }
-        if (ackedCommandId != null) {
-            sendCommandAck(ackedCommandId); // lệnh thực thi thành công → ACK kèm commandId
+        if (result != null && result.accepted()) {
+            sendCommandAck(result); // lệnh thực thi thành công → ACK kèm kết quả thật
         } else if (actionDispatcher == null) {
-            sendCommandAck(command.commandId()); // dispatcher tắt: vẫn ACK để không treo Server
+            // Dispatcher tắt: vẫn ACK để không treo Server (không nói là đã kill).
+            sendAckPayload(java.util.Map.of("commandId", String.valueOf(command.commandId())),
+                    "command " + command.commandId());
         }
 
         try {
@@ -1285,10 +1295,51 @@ public class TcpClientEngine implements AutoCloseable {
         }
     }
 
-    /** Gửi ACK cho lệnh COMMAND — payload chứa commandId (PROTOCOL.md Mục 3.5). */
-    private void sendCommandAck(String commandId) {
-        sendAckPayload(java.util.Map.of("commandId", String.valueOf(commandId)),
-                "command " + commandId);
+    /**
+     * Gửi ACK cho lệnh COMMAND kèm kết quả THẬT (PROTOCOL.md Mục 3.5):
+     * {@code commandId} + {@code commandStatus}/{@code commandMessage} để
+     * Server không báo "đã kill" khi OS chưa áp dụng.
+     */
+    private void sendCommandAck(ActionDispatcher.DispatchResult result) {
+        java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("commandId", String.valueOf(result.commandId()));
+        if (result.status() != null && !result.status().isBlank()) {
+            payload.put("commandStatus", result.status());
+        }
+        if (result.message() != null && !result.message().isBlank()) {
+            payload.put("commandMessage", result.message());
+        }
+        sendAckPayload(payload, "command " + result.commandId()
+                + (result.status() == null ? "" : " (" + result.status() + ")"));
+    }
+
+    /**
+     * Đưa CONFIG_SYNC vào luồng áp dụng riêng (giữ thứ tự): luồng đọc socket
+     * luôn rảnh để xử lý heartbeat/COMMAND/INPUT_* và trả ACK ngay.
+     */
+    private void submitConfigSync(BaseMessage<?> message) {
+        ExecutorService executor;
+        synchronized (this) {
+            executor = configApplyExecutor;
+            if (executor == null || executor.isShutdown()) {
+                executor = Executors.newSingleThreadExecutor(
+                        namedDaemonFactory("parental-client-config-apply"));
+                configApplyExecutor = executor;
+            }
+        }
+        try {
+            executor.execute(() -> handleConfigSync(message));
+        } catch (RejectedExecutionException e) {
+            log.warn("CONFIG_SYNC dropped (apply executor stopping): {}", e.getMessage());
+        }
+    }
+
+    private synchronized void shutdownConfigApplyExecutor() {
+        ExecutorService executor = configApplyExecutor;
+        configApplyExecutor = null;
+        if (executor != null) {
+            executor.shutdownNow();
+        }
     }
 
     /** Gửi ACK chung (command/config) — một nơi khóa writeLock, không ném. */
@@ -1333,6 +1384,7 @@ public class TcpClientEngine implements AutoCloseable {
 
         boolean hostsApplied = true;
         boolean bypassLocked = true;
+        boolean dnsRefreshed = true;
         String hostsMessage = "hosts=disabled";
         if (hostsFileManager != null) {
             try {
@@ -1340,6 +1392,9 @@ public class TcpClientEngine implements AutoCloseable {
                         hostsFileManager.applyBlockedDomainsDetailed(configSync.blockedDomains());
                 hostsApplied = result.applied();
                 bypassLocked = result.bypassFullyLocked();
+                // Flush DNS thất bại = chưa "áp dụng ngay": tên miền đã cache có
+                // thể còn truy cập được tới khi hết hạn. Không báo APPLIED.
+                dnsRefreshed = result.dnsRefreshed();
                 hostsMessage = result.message();
                 if (!hostsFileManager.isBypassConfigured()
                         && !configSync.blockedDomains().isEmpty()) {
@@ -1347,14 +1402,17 @@ public class TcpClientEngine implements AutoCloseable {
                     hostsMessage += "; bypass=NOT-CONFIGURED";
                 }
             } catch (RuntimeException e) {
-                // tuyệt đối không để lỗi hosts làm chết luồng đọc socket
+                // Lỗi enforcer không được làm gãy engine: luồng áp dụng riêng
+                // vẫn phải gửi ACK thật cho Server (PARTIAL/FAILED).
                 hostsApplied = false;
                 bypassLocked = false;
+                dnsRefreshed = false;
                 hostsMessage = "hosts: exception " + e.getMessage();
                 log.error("Applying blocked domains failed: {}", e.getMessage());
             }
         } else if (!configSync.blockedDomains().isEmpty()) {
             hostsApplied = false;
+            dnsRefreshed = false;
             hostsMessage = "hosts: manager chưa cấu hình — không có lớp chặn domain";
         }
 
@@ -1368,8 +1426,9 @@ public class TcpClientEngine implements AutoCloseable {
                         processBlockerManager.replaceBlockedProcessesDetailed(
                                 configSync.blockedProcesses());
                 processApplied = result.applied();
-                if (result.anyAccessDenied()) {
-                    processMessage = "processes=PARTIAL (taskkill Access Denied — app elevated vẫn chạy)";
+                if (result.anyProcessStillRunning()) {
+                    processMessage = "processes=PARTIAL (taskkill Access Denied hoặc tiến trình vẫn "
+                            + "còn chạy — app elevated)";
                 }
             } catch (RuntimeException e) {
                 processApplied = false;
@@ -1381,7 +1440,7 @@ public class TcpClientEngine implements AutoCloseable {
             processMessage = "processes=FAILED (manager chưa cấu hình)";
         }
 
-        boolean fullyApplied = hostsApplied && processApplied && bypassLocked;
+        boolean fullyApplied = hostsApplied && dnsRefreshed && processApplied && bypassLocked;
         String status = fullyApplied ? "APPLIED"
                 : (hostsApplied || processApplied) ? "PARTIAL" : "FAILED";
         String configMessage = hostsMessage + "; " + processMessage;
