@@ -19,6 +19,8 @@ import com.parental.common.protocol.payload.ActivityReportPayload;
 import com.parental.common.protocol.payload.CommandPayload;
 import com.parental.common.protocol.payload.ConfigSyncPayload;
 import com.parental.common.protocol.payload.HandshakePayload;
+import com.parental.common.protocol.payload.IdlePolicyPayload;
+import com.parental.common.protocol.payload.IdleStatusPayload;
 import com.parental.common.protocol.payload.MetricsPayload;
 import com.parental.common.protocol.payload.PairRequestPayload;
 import com.parental.common.protocol.payload.PairResponsePayload;
@@ -114,6 +116,25 @@ class JsonProtocolParserTest {
 
             assertEquals(MessageType.CONFIG_SYNC, received.getType());
             assertEquals(payload, received.getPayload());
+        }
+
+        @Test
+        @DisplayName("Idle policy và status giữ nguyên dữ liệu")
+        void idleMessagesRoundTrip() throws Exception {
+            BaseMessage<IdlePolicyPayload> policy =
+                    BaseMessage.of(MessageType.IDLE_POLICY, "server", new IdlePolicyPayload(true));
+            BaseMessage<?> receivedPolicy = parser.fromLine(parser.toLine(policy));
+
+            assertEquals(MessageType.IDLE_POLICY, receivedPolicy.getType());
+            assertEquals(new IdlePolicyPayload(true), receivedPolicy.getPayload());
+
+            BaseMessage<IdleStatusPayload> status = BaseMessage.of(
+                    MessageType.IDLE_STATUS, "client-01",
+                    new IdleStatusPayload(IdleState.WARNING_RED));
+            BaseMessage<?> receivedStatus = parser.fromLine(parser.toLine(status));
+
+            assertEquals(MessageType.IDLE_STATUS, receivedStatus.getType());
+            assertEquals(new IdleStatusPayload(IdleState.WARNING_RED), receivedStatus.getPayload());
         }
 
         @Test

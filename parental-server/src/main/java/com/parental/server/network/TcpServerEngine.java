@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -15,8 +17,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.parental.common.protocol.BaseMessage;
+import com.parental.common.protocol.IdleState;
 import com.parental.common.protocol.JsonProtocolParser;
 import com.parental.common.protocol.MessageType;
+import com.parental.common.protocol.payload.IdlePolicyPayload;
+import com.parental.common.protocol.payload.IdleStatusPayload;
 import com.parental.common.protocol.payload.MonitorStatusPayload;
 import com.parental.common.protocol.payload.UnpairPayload;
 import com.parental.server.db.ActivityDao;
@@ -57,6 +62,31 @@ public class TcpServerEngine {
     private final ClientSessionManager sessionManager = new ClientSessionManager();
     private final JsonProtocolParser parser = new JsonProtocolParser();
     private final AtomicBoolean running = new AtomicBoolean(false);
+    /** Per-Client runtime policy; deliberately resets to OFF when Server restarts. */
+    private final Set<String> idlePolicyEnabledClientIds = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, IdleStatusPayload> idleStatuses = new ConcurrentHashMap<>();
+    private final ClientConnectionListener idlePolicyListener = new ClientConnectionListener() {
+        @Override
+        public void onClientConnected(ClientSession session) {
+            sendIdlePolicy(session);
+        }
+
+        @Override
+        public void onClientDisconnected(String clientId, DisconnectReason reason) {
+            idleStatuses.remove(clientId);
+        }
+
+        @Override
+        public void onIdleStatus(ClientSession session, IdleStatusPayload status) {
+            if (idlePolicyEnabledClientIds.contains(session.getClientId())
+                    || status.state() == IdleState.DISABLED) {
+                idleStatuses.put(session.getClientId(), status);
+            } else {
+                log.warn("[{}] Ignoring idle status while policy is disabled: {}",
+                        session.getClientId(), status.state());
+            }
+        }
+    };
 
     /** DB layer (Task 4.1) — nullable: null = chạy không database. */
     private final DatabaseManager databaseManager;
@@ -125,6 +155,7 @@ public class TcpServerEngine {
         this.poolSize = poolSize;
         this.heartbeatTimeoutSeconds = heartbeatTimeoutSeconds;
         this.databaseManager = databaseManager;
+        sessionManager.addConnectionListener(idlePolicyListener);
         if (databaseManager != null) {
             this.clientDao = new ClientDao(databaseManager);
             this.metricsDao = new MetricsDao(databaseManager);
@@ -342,6 +373,46 @@ public class TcpServerEngine {
                 monitorRuleEngine.profile().describeSchedule());
     }
 
+    /**
+     * Enables/disables the idle-lock policy for one managed Client. The choice
+     * is in-memory only and defaults OFF after a Server restart.
+     */
+    public boolean setIdlePolicyEnabled(String clientId, boolean enabled) {
+        if (clientId == null || clientId.isBlank()) {
+            return false;
+        }
+        if (enabled) {
+            idlePolicyEnabledClientIds.add(clientId);
+            idleStatuses.remove(clientId);
+        } else {
+            idlePolicyEnabledClientIds.remove(clientId);
+            idleStatuses.put(clientId, new IdleStatusPayload(IdleState.DISABLED));
+        }
+        ClientSession session = sessionManager.get(clientId);
+        if (session != null) {
+            sendIdlePolicy(session);
+        }
+        return true;
+    }
+
+    public boolean isIdlePolicyEnabled(String clientId) {
+        return clientId != null && idlePolicyEnabledClientIds.contains(clientId);
+    }
+
+    /** Latest transient idle status; null means enabled but no Client report yet. */
+    public IdleStatusPayload getIdleStatus(String clientId) {
+        return clientId == null ? null : idleStatuses.get(clientId);
+    }
+
+    private void sendIdlePolicy(ClientSession session) {
+        boolean enabled = idlePolicyEnabledClientIds.contains(session.getClientId());
+        if (!session.send(BaseMessage.of(MessageType.IDLE_POLICY, SERVER_ID,
+                new IdlePolicyPayload(enabled)))) {
+            log.warn("[{}] Could not send IDLE_POLICY (enabled={}); state will be resent on reconnect",
+                    session.getClientId(), enabled);
+        }
+    }
+
     /** Cổng thực tế đang lắng nghe (hữu ích khi khởi tạo với port 0). */
     public int getPort() {
         return serverSocket != null && serverSocket.isBound() ? serverSocket.getLocalPort() : port;
@@ -441,6 +512,10 @@ public class TcpServerEngine {
      *         {@code false} nếu client offline (vẫn coi là thu hồi xong)
      */
     public boolean unpairClient(String clientId, String reason) {
+        if (clientId != null) {
+            idlePolicyEnabledClientIds.remove(clientId);
+            idleStatuses.remove(clientId);
+        }
         ClientSession session = sessionManager.get(clientId);
         if (session == null || session.isClosed()) {
             log.info("Unpair client [{}]: offline — no UNPAIR message needed", clientId);

@@ -58,4 +58,9 @@ public interface ClientConnectionListener {
     default void onRemoteInputAck(ClientSession session,
             com.parental.common.protocol.payload.RemoteInputAckPayload ack) {
     }
+
+    /** Client vừa đổi mức idle; chỉ có trạng thái, không có nội dung input. */
+    default void onIdleStatus(ClientSession session,
+            com.parental.common.protocol.payload.IdleStatusPayload status) {
+    }
 }

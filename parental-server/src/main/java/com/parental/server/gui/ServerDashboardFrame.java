@@ -145,6 +145,8 @@ public class ServerDashboardFrame extends JFrame {
     private JTextField activityFilterField;
     private javax.swing.table.TableRowSorter<javax.swing.table.TableModel> activitySorter;
     private JButton clearActivityButton;
+    private JButton idlePolicyButton;
+    private JLabel idleStatusLabel;
 
     // --- Quick actions ---
     private JButton pauseButton;
@@ -605,6 +607,14 @@ public class ServerDashboardFrame extends JFrame {
         clearActivityButton = createWhiteActionButton("Xóa lịch sử hoạt động", DashboardIcons.trash(14, TEXT_DARK));
         clearActivityButton.addActionListener(e -> clearActivityHistory());
 
+        idleStatusLabel = new JLabel("Khóa khi nhàn rỗi: Tắt", SwingConstants.CENTER);
+        idleStatusLabel.setForeground(TEXT_MUTED);
+        idleStatusLabel.setFont(idleStatusLabel.getFont().deriveFont(Font.BOLD, 12f));
+        idleStatusLabel.setOpaque(true);
+        idleStatusLabel.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(0xCB, 0xD5, 0xE1), 1, true),
+                BorderFactory.createEmptyBorder(5, 10, 5, 10)));
+
         JButton expandButton = createWhiteActionButton("Xem toàn bộ / Mở rộng", DashboardIcons.grid(14, TEXT_DARK));
         expandButton.addActionListener(e -> openExpandedActivityDialog());
 
@@ -672,6 +682,11 @@ public class ServerDashboardFrame extends JFrame {
         tableScroll.setBorder(BorderFactory.createLineBorder(new Color(0xE2, 0xE8, 0xF0), 1));
         tableScroll.getViewport().setBackground(Color.WHITE);
 
+        JPanel idleStatusRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+        idleStatusRow.setOpaque(false);
+        idleStatusRow.setBorder(BorderFactory.createEmptyBorder(0, 0, 6, 0));
+        idleStatusRow.add(idleStatusLabel);
+
         JLabel quickActionTitle = new JLabel("Điều khiển nhanh (tùy chọn)");
         quickActionTitle.setFont(quickActionTitle.getFont().deriveFont(Font.BOLD, 12f));
         quickActionTitle.setForeground(TEXT_DARK);
@@ -683,6 +698,13 @@ public class ServerDashboardFrame extends JFrame {
                 new Color(0xF1, 0xF5, 0xF9), new Color(0xCB, 0xD5, 0xE1), new Color(0x64, 0x74, 0x8B));
         sendAlertButton = createPillActionButton("Gửi cảnh báo", DashboardIcons.power(15, new Color(0x15, 0x80, 0x3D)),
                 new Color(0xE6, 0xF7, 0xEC), new Color(0x86, 0xEF, 0xAC), new Color(0x15, 0x80, 0x3D));
+        idlePolicyButton = createPillActionButton("Bật khóa sau idle",
+                DashboardIcons.monitor(15, new Color(0xB9, 0x1C, 0x1C)),
+                new Color(0xFE, 0xF3, 0xC7), new Color(0xFD, 0xD7, 0x4A),
+                new Color(0x92, 0x4A, 0x00));
+        idlePolicyButton.setToolTipText(
+                "Theo dõi idle trên Client: cảnh báo vàng 5s, đỏ 10s, khóa màn hình 15s");
+        idlePolicyButton.addActionListener(event -> toggleIdlePolicyForSelected());
 
         alertMessageField = new JTextField(16);
 
@@ -711,6 +733,7 @@ public class ServerDashboardFrame extends JFrame {
 
         JPanel actionBtnsRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
         actionBtnsRow.setOpaque(false);
+        actionBtnsRow.add(idlePolicyButton);
         actionBtnsRow.add(pauseButton);
         actionBtnsRow.add(resumeButton);
         actionBtnsRow.add(sendAlertButton);
@@ -719,6 +742,7 @@ public class ServerDashboardFrame extends JFrame {
         content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
         content.setOpaque(false);
         content.add(toolbar);
+        content.add(idleStatusRow);
         content.add(tableScroll);
         content.add(quickActionTitle);
         content.add(actionBtnsRow);
@@ -1160,6 +1184,16 @@ public class ServerDashboardFrame extends JFrame {
             }
 
             @Override
+            public void onIdleStatus(ClientSession session,
+                    com.parental.common.protocol.payload.IdleStatusPayload status) {
+                SwingUtilities.invokeLater(() -> {
+                    appendEventLog("[IDLE] Client '" + session.getClientId()
+                            + "' báo trạng thái " + status.state());
+                    updateIdlePolicyUi();
+                });
+            }
+
+            @Override
             public void onCommandAck(ClientSession session, String commandId,
                     String status, String message) {
                 SwingUtilities.invokeLater(() -> {
@@ -1255,6 +1289,7 @@ public class ServerDashboardFrame extends JFrame {
             return;
         }
         String clientId = selected.clientId();
+        updateIdlePolicyUi();
 
         boolean hasAlias = selected.alias() != null && !selected.alias().isBlank();
         deviceNameField.setText(hasAlias
@@ -1334,6 +1369,7 @@ public class ServerDashboardFrame extends JFrame {
             usageBar.setForeground(new Color(0x94, 0xA3, 0xB8));
         }
         updateQuickActionButtons();
+        updateIdlePolicyUi();
     }
 
     private void clearCenterPanel() {
@@ -1348,6 +1384,7 @@ public class ServerDashboardFrame extends JFrame {
         if (activeAppBadge != null) {
             activeAppBadge.setText("—");
         }
+        updateIdlePolicyUi();
         clearActivityTable();
         quotaBar.setValue(0);
         quotaTextLabel.setText("Chưa chọn thiết bị");
@@ -1543,6 +1580,95 @@ public class ServerDashboardFrame extends JFrame {
             ClientRecord selected = deviceList != null ? deviceList.getSelectedValue() : null;
             remoteScreenButton.setEnabled(selected != null && "ONLINE".equals(selected.status()));
         }
+        updateIdlePolicyUi();
+    }
+
+    private void toggleIdlePolicyForSelected() {
+        ClientRecord selected = deviceList != null ? deviceList.getSelectedValue() : null;
+        if (selected == null) {
+            appendEventLog("[!] Chưa chọn thiết bị để bật chính sách idle");
+            return;
+        }
+        String clientId = selected.clientId();
+        boolean enable = !serverEngine.isIdlePolicyEnabled(clientId);
+        if (enable) {
+            int confirm = JOptionPane.showConfirmDialog(this,
+                    "Bật chính sách trên '" + displayName(selected) + "'?\n\n"
+                            + "• Cảnh báo vàng sau 5 giây không thao tác\n"
+                            + "• Cảnh báo đỏ sau 10 giây\n"
+                            + "• Khóa phiên Windows sau 15 giây\n"
+                            + "• Bộ đếm reset khi có thao tác bàn phím/chuột\n"
+                            + "• Không ghi lại nội dung phím hoặc chuột\n\n"
+                            + "Chính sách chỉ áp dụng cho thiết bị này và tự tắt khi Server khởi động lại.",
+                    "Xác nhận chính sách idle",
+                    JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (confirm != JOptionPane.YES_OPTION) {
+                return;
+            }
+        }
+        if (!serverEngine.setIdlePolicyEnabled(clientId, enable)) {
+            appendEventLog("[!] Không thể cập nhật chính sách idle cho '" + displayName(selected) + "'");
+            return;
+        }
+        appendEventLog((enable ? "[IDLE] Đã bật" : "[IDLE] Đã tắt")
+                + " chính sách idle cho '" + displayName(selected) + "'");
+        updateIdlePolicyUi();
+    }
+
+    private void updateIdlePolicyUi() {
+        if (idlePolicyButton == null || idleStatusLabel == null) {
+            return;
+        }
+        ClientRecord selected = deviceList != null ? deviceList.getSelectedValue() : null;
+        boolean hasSelection = selected != null;
+        boolean enabled = hasSelection && serverEngine.isIdlePolicyEnabled(selected.clientId());
+        idlePolicyButton.setEnabled(hasSelection && serverEngine.getClientDao() != null);
+        idlePolicyButton.setText(enabled ? "Tắt khóa sau idle" : "Bật khóa sau idle");
+
+        if (!hasSelection) {
+            setIdleStatusBadge("Khóa khi nhàn rỗi: Chưa chọn thiết bị",
+                    new Color(0xF1, 0xF5, 0xF9), TEXT_MUTED);
+            return;
+        }
+        if (!enabled) {
+            setIdleStatusBadge("Khóa khi nhàn rỗi: Tắt",
+                    new Color(0xF1, 0xF5, 0xF9), TEXT_MUTED);
+            return;
+        }
+        if (sessionManager.get(selected.clientId()) == null) {
+            setIdleStatusBadge("Đã bật · chờ Client kết nối",
+                    new Color(0xE8, 0xF0, 0xFE), PRIMARY_ACCENT);
+            return;
+        }
+        com.parental.common.protocol.payload.IdleStatusPayload idleStatus =
+                serverEngine.getIdleStatus(selected.clientId());
+        if (idleStatus == null || idleStatus.state() == null) {
+            setIdleStatusBadge("Đã bật · chờ trạng thái Client",
+                    new Color(0xE8, 0xF0, 0xFE), PRIMARY_ACCENT);
+            return;
+        }
+        switch (idleStatus.state()) {
+            case ACTIVE -> setIdleStatusBadge("Client đang hoạt động",
+                    new Color(0xE6, 0xF7, 0xEC), new Color(0x15, 0x80, 0x3D));
+            case WARNING_YELLOW -> setIdleStatusBadge("Cảnh báo vàng · không thao tác 5 giây",
+                    new Color(0xFE, 0xF3, 0xC7), new Color(0x92, 0x4A, 0x00));
+            case WARNING_RED -> setIdleStatusBadge("Cảnh báo đỏ · không thao tác 10 giây",
+                    new Color(0xFE, 0xE2, 0xE2), new Color(0xB9, 0x1C, 0x1C));
+            case LOCKED -> setIdleStatusBadge("Client đã chấp nhận lệnh khóa sau 15 giây",
+                    new Color(0xFE, 0xE2, 0xE2), new Color(0xB9, 0x1C, 0x1C));
+            case LOCK_FAILED -> setIdleStatusBadge("Lỗi: Client không khóa được màn hình",
+                    new Color(0xFE, 0xE2, 0xE2), new Color(0xB9, 0x1C, 0x1C));
+            case UNSUPPORTED -> setIdleStatusBadge("Client không hỗ trợ chính sách idle",
+                    new Color(0xE2, 0xE8, 0xF0), new Color(0x33, 0x41, 0x55));
+            case DISABLED -> setIdleStatusBadge("Khóa khi nhàn rỗi: Tắt",
+                    new Color(0xF1, 0xF5, 0xF9), TEXT_MUTED);
+        }
+    }
+
+    private void setIdleStatusBadge(String text, Color background, Color foreground) {
+        idleStatusLabel.setText(text);
+        idleStatusLabel.setBackground(background);
+        idleStatusLabel.setForeground(foreground);
     }
 
     private void deleteSelectedDevice() {

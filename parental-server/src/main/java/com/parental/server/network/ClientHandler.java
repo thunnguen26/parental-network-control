@@ -22,6 +22,7 @@ import com.parental.common.protocol.MessageType;
 import com.parental.common.protocol.ProtocolParseException;
 import com.parental.common.protocol.payload.ActivityReportPayload;
 import com.parental.common.protocol.payload.HandshakePayload;
+import com.parental.common.protocol.payload.IdleStatusPayload;
 import com.parental.common.protocol.payload.MetricsPayload;
 import com.parental.common.protocol.payload.PairRequestPayload;
 import com.parental.common.protocol.payload.PairResponsePayload;
@@ -344,6 +345,19 @@ public class ClientHandler implements Runnable {
                         log.warn("[{}] INPUT_ACK với payload không hợp lệ", session.getClientId());
                     }
                 }
+                case IDLE_STATUS -> {
+                    session.setLastHeartbeatTimestamp(Instant.now().getEpochSecond());
+                    if (message.getPayload() instanceof IdleStatusPayload status
+                            && status.state() != null) {
+                        sessionManager.fireIdleStatus(session, status);
+                        log.debug("[{}] IDLE_STATUS {}", session.getClientId(), status.state());
+                    } else {
+                        log.warn("[{}] IDLE_STATUS with invalid payload", session.getClientId());
+                    }
+                }
+                case IDLE_POLICY ->
+                        log.warn("[{}] IDLE_POLICY from client ignored (server-only message)",
+                                session.getClientId());
                 case INPUT_CONTROL, INPUT_EVENT ->
                         log.warn("[{}] {} from client ignored (server-only message)",
                                 session.getClientId(), message.getType());

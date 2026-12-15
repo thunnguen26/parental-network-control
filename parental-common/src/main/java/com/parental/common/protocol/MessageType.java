@@ -50,5 +50,9 @@ public enum MessageType {
      * client biết đang/không giám sát để hiển thị minh bạch. Không chứa bằng
      * chứng hay nội dung cảnh báo.
      */
-    MONITOR_STATUS
+    MONITOR_STATUS,
+    /** Server bật/tắt chính sách khóa khi Client không hoạt động (Mục 3.13). */
+    IDLE_POLICY,
+    /** Client báo trạng thái idle theo ngưỡng cho Server Dashboard (Mục 3.13). */
+    IDLE_STATUS
 }

@@ -17,6 +17,9 @@ import com.parental.client.enforcement.ActionDispatcher;
 import com.parental.client.enforcement.HostsFileManager;
 import com.parental.client.enforcement.SystemTrayAlertNotifier;
 import com.parental.client.enforcement.WindowsNetshEnforcer;
+import com.parental.client.idle.ClientIdlePolicyController;
+import com.parental.client.idle.IdleWarningWindow;
+import com.parental.client.idle.WindowsLastInputIdleTimeProvider;
 import com.parental.client.identity.ClientIdentityManager;
 import com.parental.client.identity.ClientIdentityManager.ClientIdentity;
 import com.parental.client.identity.ClientPairingFrame;
@@ -289,13 +292,15 @@ public class ClientApp {
                     + "nếu không, chặn domain sẽ chỉ báo PARTIAL và không có hiệu lực.",
                     hostsFileManager.getHostsFilePath());
         }
+        com.parental.client.power.WindowsPowerCommandExecutor powerCommandExecutor =
+                new com.parental.client.power.WindowsPowerCommandExecutor();
         ActionDispatcher actionDispatcher = new ActionDispatcher(
                 enforcer, notifier, metricsCollector, processBlocker,
                 // Tính năng 3.4: allowlist LOCK/LOGOFF/RESTART/SHUTDOWN — không
                 // nhận shell/command tùy ý; lệnh từ Server phải qua xác nhận GUI.
-                new com.parental.client.power.WindowsPowerCommandExecutor());
+                powerCommandExecutor);
 
-        return new TcpClientEngine(
+        TcpClientEngine engine = new TcpClientEngine(
                 config,
                 new DefaultDeviceInfoCollector(),
                 new JsonProtocolParser(),
@@ -308,6 +313,12 @@ public class ClientApp {
                 activityCollector, // Linux: xdotool/ps — Windows: PowerShell UIA (Mục 3.9)
                 processBlocker // Mở rộng 11: đồng bộ blockedProcesses qua CONFIG_SYNC
         );
+        engine.setIdlePolicyController(new ClientIdlePolicyController(
+                new WindowsLastInputIdleTimeProvider(),
+                powerCommandExecutor,
+                new IdleWarningWindow(),
+                engine::reportIdleStatus));
+        return engine;
     }
 
     /** True khi JVM không có môi trường đồ họa (Swing không dùng được). */

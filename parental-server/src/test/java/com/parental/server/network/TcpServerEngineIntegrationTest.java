@@ -24,9 +24,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import com.parental.common.protocol.BaseMessage;
+import com.parental.common.protocol.IdleState;
 import com.parental.common.protocol.JsonProtocolParser;
 import com.parental.common.protocol.MessageType;
 import com.parental.common.protocol.payload.HandshakePayload;
+import com.parental.common.protocol.payload.IdlePolicyPayload;
+import com.parental.common.protocol.payload.IdleStatusPayload;
 import com.parental.common.protocol.payload.MetricsPayload;
 import com.parental.common.protocol.payload.ScreenFramePayload;
 
@@ -80,6 +83,12 @@ class TcpServerEngineIntegrationTest {
         return client;
     }
 
+    private void consumeDefaultIdlePolicy(FakeClient client) throws Exception {
+        BaseMessage<?> policy = parser.fromLine(client.reader().readLine());
+        assertEquals(MessageType.IDLE_POLICY, policy.getType());
+        assertEquals(new IdlePolicyPayload(false), policy.getPayload());
+    }
+
     private void awaitCondition(String description, Duration timeout, java.util.function.BooleanSupplier condition) {
         Instant deadline = Instant.now().plus(timeout);
         while (Instant.now().isBefore(deadline)) {
@@ -126,6 +135,33 @@ class TcpServerEngineIntegrationTest {
     }
 
     @Test
+    @DisplayName("Idle policy được gửi khi Client kết nối và nhận trạng thái mới")
+    void idlePolicyAndStatusUseClientSession() throws Exception {
+        String clientId = "idle-client-01";
+        engine.setIdlePolicyEnabled(clientId, true);
+        FakeClient client = connectAndHandshake(clientId, "Idle Client");
+
+        awaitCondition("idle client được đăng ký", Duration.ofSeconds(10),
+                () -> engine.getSessionManager().get(clientId) != null);
+
+        BaseMessage<?> policyMessage = parser.fromLine(client.reader().readLine());
+        assertEquals(MessageType.IDLE_POLICY, policyMessage.getType());
+        assertEquals(new IdlePolicyPayload(true), policyMessage.getPayload());
+
+        client.send(parser, BaseMessage.of(MessageType.IDLE_STATUS, clientId,
+                new IdleStatusPayload(IdleState.WARNING_YELLOW)));
+        awaitCondition("idle status được nhận", Duration.ofSeconds(5),
+                () -> engine.getIdleStatus(clientId) != null);
+        assertEquals(IdleState.WARNING_YELLOW, engine.getIdleStatus(clientId).state());
+
+        assertTrue(engine.setIdlePolicyEnabled(clientId, false));
+        BaseMessage<?> disabledPolicy = parser.fromLine(client.reader().readLine());
+        assertEquals(MessageType.IDLE_POLICY, disabledPolicy.getType());
+        assertEquals(new IdlePolicyPayload(false), disabledPolicy.getPayload());
+        client.socket().close();
+    }
+
+    @Test
     @DisplayName("Gói đầu tiên không phải HANDSHAKE -> bị từ chối, không có session")
     void nonHandshakeFirstPacketIsRejected() throws Exception {
         Socket socket = new Socket("127.0.0.1", engine.getPort());
@@ -147,6 +183,7 @@ class TcpServerEngineIntegrationTest {
     @DisplayName("HEARTBEAT -> server phản hồi ACK và cập nhật lastHeartbeatTimestamp")
     void heartbeatGetsAckAndUpdatesTimestamp() throws Exception {
         FakeClient client = connectAndHandshake("client-01", "PC-PhongKhach");
+        consumeDefaultIdlePolicy(client);
 
         awaitCondition("session sẵn sàng", Duration.ofSeconds(10),
                 () -> engine.getSessionManager().get("client-01") != null);
@@ -208,6 +245,7 @@ class TcpServerEngineIntegrationTest {
     @DisplayName("Server đẩy lệnh chủ động xuống client qua session.send() (CommandPayload)")
     void serverPushesCommandToClient() throws Exception {
         FakeClient client = connectAndHandshake("client-ctrl", "Laptop-ConTrai");
+        consumeDefaultIdlePolicy(client);
 
         awaitCondition("session sẵn sàng", Duration.ofSeconds(10),
                 () -> engine.getSessionManager().get("client-ctrl") != null);
@@ -383,6 +421,7 @@ class TcpServerEngineIntegrationTest {
                 + "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPDs0NDT/wAALCAABAAEBAREA/8QAFAABAAAAAAAA"
                 + "AAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==";
         FakeClient client = connectAndHandshake(clientId, "Laptop-ConTrai");
+        consumeDefaultIdlePolicy(client);
         awaitCondition("session sẵn sàng", Duration.ofSeconds(10),
                 () -> engine.getSessionManager().get(clientId) != null);
         ClientSession session = engine.getSessionManager().get(clientId);

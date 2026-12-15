@@ -30,6 +30,7 @@ import com.parental.client.config.ClientConfig;
 import com.parental.client.enforcement.ActionDispatcher;
 import com.parental.client.enforcement.HostsFileManager;
 import com.parental.client.enforcement.ProcessBlockerManager;
+import com.parental.client.idle.ClientIdlePolicyController;
 import com.parental.client.device.DeviceInfoCollector;
 import com.parental.client.screen.ScreenCaptureService;
 import com.parental.client.identity.ClientIdentityManager;
@@ -37,6 +38,7 @@ import com.parental.client.input.RemoteInputController;
 import com.parental.client.metrics.NetworkMetricsCollector;
 import com.parental.client.metrics.OshiNetworkMetricsCollector;
 import com.parental.common.protocol.BaseMessage;
+import com.parental.common.protocol.IdleState;
 import com.parental.common.protocol.JsonProtocolParser;
 import com.parental.common.protocol.MessageType;
 import com.parental.common.protocol.ProtocolParseException;
@@ -44,6 +46,8 @@ import com.parental.common.protocol.payload.ActivityReportPayload;
 import com.parental.common.protocol.payload.CommandPayload;
 import com.parental.common.protocol.payload.ConfigSyncPayload;
 import com.parental.common.protocol.payload.HandshakePayload;
+import com.parental.common.protocol.payload.IdlePolicyPayload;
+import com.parental.common.protocol.payload.IdleStatusPayload;
 import com.parental.common.protocol.payload.MetricsPayload;
 import com.parental.common.protocol.payload.MonitorStatusPayload;
 import com.parental.common.protocol.payload.RemoteInputAckPayload;
@@ -151,6 +155,8 @@ public class TcpClientEngine implements AutoCloseable {
      * tự bật; engine chỉ chuyển tiếp yêu cầu/sự kiện tới controller.
      */
     private final RemoteInputController remoteInputController;
+    /** Idle policy is server-controlled and disabled until an IDLE_POLICY arrives. */
+    private volatile ClientIdlePolicyController idlePolicyController;
 
     /** Scheduler riêng gửi STREAM_FRAME định kỳ khi stream đang hoạt động. */
     private volatile ScheduledExecutorService screenCaptureScheduler;
@@ -309,6 +315,14 @@ public class TcpClientEngine implements AutoCloseable {
         this.remoteInputController.setAckSender(this::sendRemoteInputAck);
     }
 
+    /** Attach the optional Client-side idle monitor before starting the engine. */
+    public void setIdlePolicyController(ClientIdlePolicyController controller) {
+        if (running.get()) {
+            throw new IllegalStateException("Idle policy controller must be attached before start");
+        }
+        this.idlePolicyController = Objects.requireNonNull(controller, "controller");
+    }
+
     // ------------------------------------------------------------------
     // Vòng đời
     // ------------------------------------------------------------------
@@ -386,6 +400,10 @@ public class TcpClientEngine implements AutoCloseable {
         stopScreenCaptureScheduler();
         shutdownMetricsScheduler();
         shutdownActivityScheduler();
+        ClientIdlePolicyController idleController = idlePolicyController;
+        if (idleController != null) {
+            idleController.close();
+        }
         // Tắt stream (nếu đang bật): giải phóng Robot + dừng chụp màn hình khi engine dừng.
         if (screenCaptureService != null) {
             screenCaptureService.stop();
@@ -1044,6 +1062,8 @@ public class TcpClientEngine implements AutoCloseable {
             case INPUT_EVENT -> handleRemoteInputEvent(message);
             case INPUT_ACK -> log.debug("INPUT_ACK from server ignored (client sends only)");
             case MONITOR_STATUS -> handleMonitorStatus(message);
+            case IDLE_POLICY -> handleIdlePolicy(message);
+            case IDLE_STATUS -> log.warn("IDLE_STATUS from server ignored (client sends only)");
             case HANDSHAKE, HEARTBEAT, METRICS_REPORT, PAIR_REQUEST, PAIR_RESPONSE ->
                     log.debug("Unexpected {} from server, ignored", message.getType());
             case ACTIVITY_REPORT -> log.debug("ACTIVITY_REPORT from server ignored (client does not expect)");
@@ -1085,6 +1105,54 @@ public class TcpClientEngine implements AutoCloseable {
             }
         } catch (RuntimeException e) {
             log.debug("MONITOR_STATUS notification ignored: {}", e.getClass().getSimpleName());
+        }
+    }
+
+    private void handleIdlePolicy(BaseMessage<?> message) {
+        lastServerActivityMs.set(System.currentTimeMillis());
+        if (!(message.getPayload() instanceof IdlePolicyPayload policy)) {
+            log.warn("IDLE_POLICY with invalid payload ignored");
+            return;
+        }
+        ClientIdlePolicyController controller = idlePolicyController;
+        if (controller == null) {
+            log.warn("IDLE_POLICY received without an idle controller");
+            reportIdleStatus(new IdleStatusPayload(
+                    policy.enabled() ? IdleState.UNSUPPORTED : IdleState.DISABLED));
+            return;
+        }
+        log.info("IDLE_POLICY received: enabled={}", policy.enabled());
+        controller.setEnabled(policy.enabled());
+    }
+
+    /** Sends state-only idle telemetry; no keyboard or mouse event data is included. */
+    public void reportIdleStatus(IdleStatusPayload status) {
+        if (status == null) {
+            log.warn("Cannot send null idle status");
+            return;
+        }
+        String line;
+        try {
+            line = parser.toLine(BaseMessage.of(MessageType.IDLE_STATUS,
+                    config.getClientId(), status));
+        } catch (ProtocolParseException e) {
+            log.error("Serialize IDLE_STATUS failed: {}", e.getMessage());
+            return;
+        }
+        try {
+            synchronized (writeLock) {
+                Writer w = writer;
+                Socket s = socket;
+                if (!running.get() || w == null || s == null || s.isClosed()) {
+                    log.debug("IDLE_STATUS {} not sent: no active connection", status.state());
+                    return;
+                }
+                w.write(line);
+                w.flush();
+            }
+            log.debug("IDLE_STATUS sent: {}", status.state());
+        } catch (IOException e) {
+            log.warn("Failed to send IDLE_STATUS {}: {}", status.state(), e.getMessage());
         }
     }
 

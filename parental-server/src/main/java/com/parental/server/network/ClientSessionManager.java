@@ -114,6 +114,18 @@ public class ClientSessionManager {
         }
     }
 
+    /** Fire Client idle-state transition to listeners (Dashboard, etc.). */
+    public void fireIdleStatus(ClientSession session,
+            com.parental.common.protocol.payload.IdleStatusPayload status) {
+        for (ClientConnectionListener listener : listeners) {
+            try {
+                listener.onIdleStatus(session, status);
+            } catch (RuntimeException e) {
+                log.error("ConnectionListener.onIdleStatus threw: {}", e.getMessage());
+            }
+        }
+    }
+
     /**
      * Đăng ký phiên mới. Nếu clientId đã tồn tại (reconnect đè lên) thì phiên
      * cũ bị đóng trước khi thay thế (reason REPLACED) để không rò rỉ socket.
