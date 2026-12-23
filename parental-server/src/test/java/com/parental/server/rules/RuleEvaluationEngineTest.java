@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -151,6 +152,16 @@ class RuleEvaluationEngineTest {
                 .count();
     }
 
+    private static String firstCommandReason(List<BaseMessage<?>> sent, ActionType action) {
+        return sent.stream()
+                .filter(m -> m.getType() == MessageType.COMMAND)
+                .map(m -> (CommandPayload) m.getPayload())
+                .filter(p -> p.action() == action)
+                .map(CommandPayload::reason)
+                .findFirst()
+                .orElse(null);
+    }
+
     /** Bộ dựng dùng chung: DB memory riêng + DAO + session manager + engine mặc định. */
     private record Harness(DatabaseManager db, ClientDao clientDao, RuleDao ruleDao,
                            MetricsDao metricsDao, CommandLogDao commandLogDao,
@@ -176,8 +187,8 @@ class RuleEvaluationEngineTest {
     }
 
     @Test
-    @DisplayName("Vi phạm khung giờ (23:00 ngoài 08:00-22:00) → PAUSE 1 lần, chu kỳ sau không spam")
-    void violationOutsideSchedulePausesOnce() {
+    @DisplayName("Vi phạm khung giờ → ALERT cho Client và PAUSE; chu kỳ sau không spam")
+    void violationOutsideScheduleAlertsAndPausesOnce() {
         Harness h = Harness.create();
         FakeClientSession session = new FakeClientSession("kid-01");
         h.sessions().register(session);
@@ -189,6 +200,9 @@ class RuleEvaluationEngineTest {
         engine.evaluateAll();
         engine.evaluateAll(); // chu kỳ 2: đã khóa → không gửi thêm lệnh
 
+        assertEquals(1, countCommands(session.sent, ActionType.ALERT));
+        assertEquals("Đang ngoài khung giờ được phép sử dụng mạng.",
+                firstCommandReason(session.sent, ActionType.ALERT));
         assertEquals(1, countCommands(session.sent, ActionType.PAUSE_NETWORK));
         assertTrue(h.commandLogDao().countByStatus(CommandLogDao.STATUS_SENT) >= 1);
         BaseMessage<CommandPayload> cmd = lastCommand(session.sent);
@@ -197,6 +211,32 @@ class RuleEvaluationEngineTest {
         assertEquals(RuleEvaluationEngine.REASON_TIME_SCHEDULE, cmd.getPayload().reason());
         assertNotNull(cmd.getPayload().commandId());
         assertTrue(engine.isEnforced("kid-01"));
+    }
+
+    @Test
+    @DisplayName("Kết thúc rồi tái phát vi phạm khung giờ → gửi cảnh báo lại cho chu kỳ mới")
+    void violationAlertResetsAfterViolationClears() {
+        Harness h = Harness.create();
+        FakeClientSession session = new FakeClientSession("kid-schedule-cycle");
+        h.sessions().register(session);
+        h.registerClient("kid-schedule-cycle");
+        h.ruleDao().upsertRule("kid-schedule-cycle",
+                new ConfigSyncPayload(List.of(), 0, 0, "08:00", "22:00"));
+        AtomicReference<LocalTime> now = new AtomicReference<>(LocalTime.of(23, 0));
+        RuleEvaluationEngine engine = new RuleEvaluationEngine(
+                h.sessions(), h.ruleDao(), h.metricsDao(), h.commandLogDao(), 1, now::get);
+
+        engine.evaluateAll();
+        engine.evaluateAll();
+        assertEquals(1, countCommands(session.sent, ActionType.ALERT));
+
+        now.set(LocalTime.NOON);
+        engine.evaluateAll(); // hết vi phạm, mạng được khôi phục
+        now.set(LocalTime.of(23, 0));
+        engine.evaluateAll(); // vi phạm mới
+
+        assertEquals(2, countCommands(session.sent, ActionType.ALERT));
+        assertEquals(2, countCommands(session.sent, ActionType.PAUSE_NETWORK));
     }
 
     @Test
@@ -275,8 +315,8 @@ class RuleEvaluationEngineTest {
     }
 
     @Test
-    @DisplayName("Vi phạm dung lượng (tổng DB hôm nay > quota) → PAUSE với reason quota")
-    void trafficQuotaViolationPauses() {
+    @DisplayName("Vượt quota lưu lượng → ALERT cho Client và PAUSE")
+    void trafficQuotaViolationAlertsAndPauses() {
         Harness h = Harness.create();
         FakeClientSession session = new FakeClientSession("kid-06");
         h.sessions().register(session);
@@ -285,13 +325,17 @@ class RuleEvaluationEngineTest {
         h.metricsDao().insert("kid-06", new MetricsPayload(700_000, 400_000, 0, 0, 0, "ACTIVE"));
 
         h.engine().evaluateAll();
+        h.engine().evaluateAll();
 
+        assertEquals(1, countCommands(session.sent, ActionType.ALERT));
+        assertEquals("Bạn đã vượt giới hạn lưu lượng mạng cho phép trong ngày.",
+                firstCommandReason(session.sent, ActionType.ALERT));
         assertEquals(1, countCommands(session.sent, ActionType.PAUSE_NETWORK));
         assertEquals(RuleEvaluationEngine.REASON_TRAFFIC_QUOTA, lastCommand(session.sent).getPayload().reason());
     }
 
     @Test
-    @DisplayName("Pre-warning ALERT: còn ≤ 5 phút → ALERT ĐÚNG 1 lần trước PAUSE; không lặp")
+    @DisplayName("Pre-warning và cảnh báo hết hạn: mỗi loại gửi một lần trước/sau khi chạm ngưỡng")
     void preWarningAlertSentOnce() {
         Harness h = Harness.create();
         FakeClientSession session = new FakeClientSession("kid-07");
@@ -308,11 +352,14 @@ class RuleEvaluationEngineTest {
         assertEquals(1, countCommands(session.sent, ActionType.ALERT));
         assertEquals(0, countCommands(session.sent, ActionType.PAUSE_NETWORK));
 
-        // Lượt 2: dùng 4200s > 3900s → PAUSE (ALERT không lặp)
+        // Lượt 2: dùng 4200s > 3900s → cảnh báo vi phạm + PAUSE
         session.setLastMetrics(new MetricsPayload(0, 0, 0, 0, 4200, "ACTIVE"));
         engine.evaluateAll();
-        assertEquals(1, countCommands(session.sent, ActionType.ALERT));
+        assertEquals(2, countCommands(session.sent, ActionType.ALERT));
         assertEquals(1, countCommands(session.sent, ActionType.PAUSE_NETWORK));
+
+        engine.evaluateAll(); // vẫn vi phạm → không gửi ALERT lặp
+        assertEquals(2, countCommands(session.sent, ActionType.ALERT));
     }
 
     @Test

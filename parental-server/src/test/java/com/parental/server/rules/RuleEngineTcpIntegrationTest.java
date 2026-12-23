@@ -42,7 +42,8 @@ import com.parental.server.network.TcpServerEngine;
  * end-to-end qua TCP thật (socket loopback, file DB @TempDir WAL — không flaky):
  * <ol>
  *   <li>Client ảo handshake + METRICS_REPORT vi phạm quota → engine gửi
- *       COMMAND(PAUSE_NETWORK) qua socket, command_logs = SENT; client ACK → ACKED.</li>
+ *       COMMAND(ALERT) rồi COMMAND(PAUSE_NETWORK) qua socket; client ACK lệnh
+ *       pause → command_logs = ACKED.</li>
  *   <li>Nới lỏng rule (quota lớn hơn) → engine tự gửi COMMAND(RESUME_NETWORK).</li>
  *   <li>Client chưa có rule → engine không can thiệp.</li>
  *   <li>Engine chạy không DB → không tạo Rule Engine (legacy path).</li>
@@ -167,7 +168,7 @@ class RuleEngineTcpIntegrationTest {
     // ------------------------------------------------------------------
 
     @Test
-    @DisplayName("Vi phạm quota → COMMAND(PAUSE_NETWORK) qua socket + SENT trong DB; ACK → ACKED; nới lỏng rule → RESUME")
+    @DisplayName("Vi phạm quota → ALERT rồi PAUSE qua socket; ACK → ACKED; nới lỏng rule → RESUME")
     void quotaViolationTriggersPauseCommandOverTcp() throws Exception {
         connectClient("rule-client-01", "PC-Rule-1");
         engine.getRuleDao().upsertRule("rule-client-01",
@@ -175,7 +176,13 @@ class RuleEngineTcpIntegrationTest {
         writeAndFlush(BaseMessage.of(MessageType.METRICS_REPORT, "rule-client-01",
                 new MetricsPayload(3_000, 0, 0, 0, 0, "ACTIVE")));
 
-        // Đợi lệnh COMMAND PAUSE từ Rule Engine qua socket thật
+        // Client nhận cảnh báo cụ thể trước lệnh tạm dừng qua socket thật
+        BaseMessage<?> alertCommand = awaitCommand(ActionType.ALERT);
+        CommandPayload alertPayload = (CommandPayload) alertCommand.getPayload();
+        assertEquals("Bạn đã vượt giới hạn lưu lượng mạng cho phép trong ngày.",
+                alertPayload.reason());
+
+        // Lệnh COMMAND PAUSE tiếp tục được áp dụng theo chính sách hiện tại
         BaseMessage<?> pauseCommand = awaitCommand(ActionType.PAUSE_NETWORK);
         CommandPayload pausePayload = (CommandPayload) pauseCommand.getPayload();
         assertEquals(RuleEvaluationEngine.REASON_TRAFFIC_QUOTA, pausePayload.reason());

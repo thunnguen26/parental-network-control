@@ -41,11 +41,11 @@ import com.parental.server.network.ClientSessionManager;
  * <p><b>Chống spam lệnh</b> — trạng thái can thiệp là nguồn sự thật phía Server
  * lưu trong {@code ConcurrentHashMap} ({@code true} = đã gửi PAUSE chưa được
  * gỡ): PAUSE chỉ gửi khi vi phạm + chưa khóa; RESUME chỉ gửi khi đã khóa +
- * không còn vi phạm (kể cả khi phụ huynh nới lỏng/gỡ rule); ALERT pre-warning
- * chỉ gửi 1 lần cho mỗi chu kỳ vi phạm. Trạng thái được dọn khi client rời
- * mạng để phiên reconnect sau có trạng thái sạch.</p>
+ * không còn vi phạm (kể cả khi phụ huynh nới lỏng/gỡ rule); cảnh báo pre-warning
+ * và cảnh báo vi phạm chỉ gửi một lần cho mỗi chu kỳ phù hợp. Trạng thái được
+ * dọn khi client rời mạng để phiên reconnect sau có trạng thái sạch.</p>
  */
-public class RuleEvaluationEngine {
+public class    RuleEvaluationEngine {
 
     /** Ngưỡng còn lại để gửi ALERT cảnh báo trước khi khóa — 5 phút. */
     public static final long PRE_WARNING_SECONDS = 5 * 60;
@@ -81,6 +81,8 @@ public class RuleEvaluationEngine {
     private final Set<String> manualEnforcedClients = ConcurrentHashMap.newKeySet();
     /** Đã gửi ALERT pre-warning cho chu kỳ vi phạm hiện tại chưa. */
     private final ConcurrentHashMap<String, Boolean> preWarned = new ConcurrentHashMap<>();
+    /** Reason vi phạm đã được thông báo cho client trong chu kỳ hiện tại. */
+    private final ConcurrentHashMap<String, String> violationAlertsSent = new ConcurrentHashMap<>();
 
     private ScheduledExecutorService scheduler;
     private volatile boolean running;
@@ -205,6 +207,7 @@ public class RuleEvaluationEngine {
         boolean enforced = isEnforced(clientId);
 
         if (!hasActiveRule) {
+            violationAlertsSent.remove(clientId);
             if (enforced) {
                 // Phụ huynh gỡ/bỏ cấu hình rule trong khi client còn bị khóa → gỡ khóa
                 resumeNetwork(session);
@@ -213,13 +216,19 @@ public class RuleEvaluationEngine {
         }
 
         String violationReason = detectViolationReason(clientId, session, rule);
-        if (violationReason != null && !enforced) {
-            enforcePause(session, violationReason);
-        } else if (violationReason == null && enforced) {
-            // Vi phạm hết (vào khung giờ mới / ngày mới reset / nới lỏng rule) → gỡ khóa
-            resumeNetwork(session);
-        } else if (violationReason == null) {
-            sendPreWarningIfNeeded(session, clientId, rule);
+        if (violationReason != null) {
+            sendViolationAlertIfNeeded(session, clientId, violationReason);
+            if (!enforced) {
+                enforcePause(session, violationReason);
+            }
+        } else {
+            violationAlertsSent.remove(clientId);
+            if (enforced) {
+                // Vi phạm hết (vào khung giờ mới / ngày mới reset / nới lỏng rule) → gỡ khóa
+                resumeNetwork(session);
+            } else {
+                sendPreWarningIfNeeded(session, clientId, rule);
+            }
         }
         // violationReason != null && enforced → đang khóa, không spam lệnh nữa
     }
@@ -323,6 +332,7 @@ public class RuleEvaluationEngine {
             manualEnforcedClients.remove(clientId);
             clientEnforcedState.remove(clientId);
             preWarned.remove(clientId);
+            violationAlertsSent.remove(clientId);
             log.info("[{}] Manual resume — enforcement released", clientId);
         }
         return commandId;
@@ -414,6 +424,7 @@ public class RuleEvaluationEngine {
         boolean wasManual = manualEnforcedClients.remove(clientId);
         boolean wasEnforced = clientEnforcedState.remove(clientId) != null | wasManual;
         preWarned.remove(clientId);
+        violationAlertsSent.remove(clientId);
         if (wasEnforced) {
             log.info("[{}] Enforcement released (no command sent)", clientId);
         }
@@ -520,6 +531,30 @@ public class RuleEvaluationEngine {
         }
     }
 
+    /**
+     * Thông báo cho Client khi chính sách đã bị vi phạm. Mỗi reason chỉ gửi
+     * một ALERT trong một chu kỳ vi phạm; nếu gửi thất bại, lượt quét sau thử lại.
+     */
+    private void sendViolationAlertIfNeeded(ClientSession session, String clientId, String reason) {
+        if (reason.equals(violationAlertsSent.get(clientId))) {
+            return;
+        }
+
+        String message = switch (reason) {
+            case REASON_TIME_SCHEDULE ->
+                    "Đang ngoài khung giờ được phép sử dụng mạng.";
+            case REASON_USAGE_LIMIT ->
+                    "Bạn đã sử dụng hết thời gian cho phép trong ngày.";
+            case REASON_TRAFFIC_QUOTA ->
+                    "Bạn đã vượt giới hạn lưu lượng mạng cho phép trong ngày.";
+            default -> "Đã phát hiện vi phạm chính sách sử dụng mạng.";
+        };
+        if (sendCommand(session, ActionType.ALERT, message, false) != null) {
+            violationAlertsSent.put(clientId, reason);
+            log.info("Violation ALERT sent to [{}] (reason: {})", clientId, reason);
+        }
+    }
+
     /** Gỡ trạng thái can thiệp của client không còn ONLINE (reconnect có trạng thái sạch). */
     private void cleanupStatesForOfflineClients(List<ClientSession> onlineSessions) {
         Set<String> onlineIds = new HashSet<>();
@@ -529,6 +564,7 @@ public class RuleEvaluationEngine {
         clientEnforcedState.keySet().retainAll(onlineIds);
         manualEnforcedClients.retainAll(onlineIds);
         preWarned.keySet().retainAll(onlineIds);
+        violationAlertsSent.keySet().retainAll(onlineIds);
     }
 
     // ------------------------------------------------------------------
